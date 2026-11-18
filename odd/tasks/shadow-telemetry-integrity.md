@@ -66,3 +66,10 @@ for close events and recorded filter decisions. Observational only: no trading d
   (0.2% round-trip on notional vs HARD SL -5% of margin at 10x = 0.5% price distance). Capital size
   does not change this ratio. SNDK closed at -2.89 R and XAU at -1.47 R (stop overshoot; both
   closed at the same second after a restart) - not yet investigated.
+- L9: Native review lineage review-bfc59f80c725f997 (committed 878d7c1..HEAD) found 5 critical
+  findings (telemetry fallback, mixed identities, slippage counted as gross, subset could pass,
+  baseline overlap unlabeled). Bounded correction 4e785dd (158 diff lines of 190 planned),
+  116 focused tests OK. Targeted validator rejected it: lineage escalated (native_stop_required).
+  Corrected backtest: gross before fees+slippage ~0 R (H1 +0.005, H2 +0.007 in Validate); the
+  whole net loss (-0.49 R / -0.39 R) is execution cost. Non-blocking follow-up: trade_uid fallback
+  without order id and open_time is not unique (core/shadow_validation.py:202).
