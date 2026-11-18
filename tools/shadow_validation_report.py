@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Report SHADOW trades by exact trade_uid; count legacy closes without deduplication."""
+"""Report SHADOW strategy trades separately from restart/recovery-gap settlements.
+
+Deduplicate only exact trade_uid values; keep legacy closes without heuristics.
+Recovery gaps are explicit RECOVERY_GAP exits or trades opened before their run
+and closed within 300 seconds of its earliest selected event. Account equity
+includes every close; strategy metrics exclude recovery gaps.
+"""
 
 from __future__ import annotations
 
@@ -251,6 +257,21 @@ def _deduplicate_trades(
     return unique, duplicates
 
 
+def _is_recovery_gap(trade: dict[str, Any], run_starts: dict[str, datetime]) -> bool:
+    if trade.get("exit_reason") == "RECOVERY_GAP":
+        return True
+    opened = _parse_ts(trade.get("open_time"))
+    closed = _parse_ts(trade.get("_event_ts"))
+    start = run_starts.get(_run_id(trade)) if trade.get("run_id") else None
+    return bool(
+        opened is not None
+        and closed is not None
+        and start is not None
+        and opened < start
+        and 0 <= (closed - start).total_seconds() <= 300
+    )
+
+
 def _operations(records: list[dict[str, Any]], start: datetime | None, end: datetime | None) -> dict:
     if start is None or end is None:
         return {"available": False, "reason": "selected campaign has no valid timestamps"}
@@ -325,10 +346,36 @@ def build_summary(
         warnings.append("campaign identity is incomplete; set SNIPER_CODE_VERSION and emit config snapshot")
     if any(ts is None for ts in timestamps):
         warnings.append("selected campaign contains events without valid timestamps")
-    trade_metrics = _trade_metrics(trades)
-    if trade_metrics["cost_records_missing"]:
+    run_starts: dict[str, datetime] = {}
+    for event in payloads:
+        ts = _parse_ts(event.get("_event_ts"))
+        if event.get("run_id") and ts is not None:
+            run_id = _run_id(event)
+            run_starts[run_id] = min(run_starts.get(run_id, ts), ts)
+    recovery_trades = []
+    strategy_trades = []
+    for trade in trades:
+        bucket = recovery_trades if _is_recovery_gap(trade, run_starts) else strategy_trades
+        bucket.append(trade)
+    all_trade_metrics = _trade_metrics(trades)
+    trade_metrics = _trade_metrics(strategy_trades)
+    # Account-level losses remain real even when not attributed to strategy.
+    for key in ("account_return_pct", "max_drawdown_pct", "equity_curve_source", "equity_curve_status"):
+        trade_metrics[key] = all_trade_metrics[key]
+    recovery_pnl = [_finite(trade.get("pnl_usd")) for trade in recovery_trades]
+    recovery_metrics = {
+        "closed": len(recovery_trades),
+        "total_pnl_usd": round(sum(value for value in recovery_pnl if value is not None), 4),
+        "pnl_records_missing": sum(value is None for value in recovery_pnl),
+        "symbols": sorted({str(trade.get("symbol") or "UNKNOWN") for trade in recovery_trades}),
+    }
+    if recovery_trades:
+        warnings.append(
+            f"{len(recovery_trades)} closes settled after a restart/recovery gap; excluded from strategy metrics"
+        )
+    if all_trade_metrics["cost_records_missing"]:
         warnings.append("some trades lack cost fields; net-cost attribution is incomplete")
-    if trade_metrics["pnl_records_missing"]:
+    if all_trade_metrics["pnl_records_missing"]:
         warnings.append("some trades lack pnl_usd; monetary profit factor is unavailable")
     if trades and trade_metrics["equity_curve_status"] != "COMPLETE":
         warnings.append(
@@ -405,6 +452,7 @@ def build_summary(
         "latest_config": config_snapshots[-1] if config_snapshots else {},
         "filters": filter_metrics,
         "shadow_trades": trade_metrics,
+        "recovery_gap": recovery_metrics,
         "fvg": {
             "cycles": len(fvg_cycles),
             "new_gaps": sum(int(event.get("new_gaps") or 0) for event in fvg_cycles),
@@ -440,6 +488,7 @@ def render_markdown(summary: dict[str, Any]) -> str:
     filters = summary["filters"]
     trades = summary["shadow_trades"]
     integrity = summary["integrity"]
+    recovery = summary["recovery_gap"]
     account_return = trades["account_return_pct"]
     drawdown = trades["max_drawdown_pct"]
     account_return_text = f"{account_return}%" if account_return is not None else "N/A"
@@ -453,14 +502,17 @@ def render_markdown(summary: dict[str, Any]) -> str:
     )
     lines.append(f"- Model: {selection['model_type']} (bootstrap={selection['bootstrap_heuristic_mode']})")
     lines.append(f"- Period: {selection['start']} -> {selection['end']}")
-    lines.append(f"- Closed trades: {trades['closed']} | conclusion: {summary['conclusion']}")
+    lines.append(f"- Closed strategy trades: {trades['closed']} | conclusion: {summary['conclusion']}")
+    lines.append(
+        f"- Recovery-gap closes: {recovery['closed']} | net PnL USD: {recovery['total_pnl_usd']} | symbols: {', '.join(recovery['symbols']) or 'none'}"
+    )
     lines.append(
         f"- Winrate / expectancy / PF: {trades['winrate_pct']}% / {trades['expectancy_pct']} / {trades['profit_factor']}"
     )
     lines.append(
         f"- Account return / max drawdown: {account_return_text} / {drawdown_text}"
     )
-    lines.append(f"- Net PnL / fees USD: {trades['total_pnl_usd']} / {trades['fees_usd']}")
+    lines.append(f"- Strategy net PnL / fees USD: {trades['total_pnl_usd']} / {trades['fees_usd']}")
     lines.append(f"- Avg MAE / MFE: {trades['avg_mae_pct']} / {trades['avg_mfe_pct']}")
     lines.append(f"- Filters / veto rate: {filters['total']} / {filters['veto_rate_pct']}%")
     lines.append(f"- Veto reasons: {filters['veto_reasons']}")
@@ -470,7 +522,7 @@ def render_markdown(summary: dict[str, Any]) -> str:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--path", type=Path, default=DEFAULT_METRICS_PATH)
     parser.add_argument("--campaign")
     parser.add_argument("--fingerprint")

@@ -192,6 +192,13 @@ def emit_filter_decision(
     )
 
 
+def _normalized_open_time(value: Any) -> str:
+    try:
+        return parse_datetime_utc(value).isoformat()
+    except (TypeError, ValueError):
+        return str(value)
+
+
 def _trade_uid(trade: Mapping[str, Any]) -> str:
     """Identify the persisted entry, never the close's timestamp or economics."""
     order_id = str(trade.get("entry_client_order_id") or "").strip()
@@ -201,10 +208,7 @@ def _trade_uid(trade: Mapping[str, Any]) -> str:
     # as ISO text and reloads as datetime; normalize both before hashing.
     opened = trade.get("open_time")
     if opened:
-        try:
-            opened = parse_datetime_utc(opened).isoformat()
-        except (TypeError, ValueError):
-            opened = str(opened)
+        opened = _normalized_open_time(opened)
     identity = json.dumps(
         [
             str(trade.get("symbol") or ""),
@@ -260,6 +264,11 @@ def emit_shadow_trade_closed(
                 else None
             ),
             "trade_uid": _trade_uid(trade),
+            "open_time": (
+                _normalized_open_time(trade["open_time"])
+                if trade.get("open_time")
+                else None
+            ),
             "trade_key": str(trade.get("trade_key") or ""),
             "trade_instance_id": str(
                 trade.get("entry_client_order_id") or trade.get("trade_key") or ""

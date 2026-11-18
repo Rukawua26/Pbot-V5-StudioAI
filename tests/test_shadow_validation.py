@@ -121,6 +121,167 @@ class ShadowValidationMetricTests(unittest.TestCase):
         self.assertEqual(payload["fees_usd"], 0.25)
 
 
+class ShadowRecoveryGapTests(unittest.TestCase):
+    def test_emitter_normalizes_open_time_without_mutating_trade(self):
+        for opened in (
+            "2026-09-24T23:58:21.123456+02:00",
+            datetime.fromisoformat("2026-09-24T21:58:21.123456+00:00"),
+            "2026-09-24T21:58:21.123456",
+            None,
+        ):
+            with self.subTest(opened=opened):
+                trade = {
+                    "symbol": "XAU/USDT",
+                    "is_shadow": True,
+                    "open_time": opened,
+                    "entry": 100,
+                }
+                if opened is None:
+                    trade.pop("open_time")
+                original = dict(trade)
+                with patch(
+                    "core.shadow_validation.append_shadow_validation_event"
+                ) as append:
+                    shadow_validation.emit_shadow_trade_closed(
+                        trade, "HARD_SL", 97, -3, -3, -3, 0, "HARD_SL"
+                    )
+                append.assert_called_once()
+                self.assertEqual(append.call_args.args[0], "shadow_trade_closed")
+                payload = append.call_args.args[1]
+                self.assertEqual(
+                    payload["open_time"],
+                    "2026-09-24T21:58:21.123456+00:00" if opened else None,
+                )
+                self.assertEqual(payload["exit"], 97)
+                self.assertEqual(payload["pnl_usd"], -3)
+                self.assertEqual(trade, original)
+
+    def _assert_recovery_bucket(self, changes, close_ts, recovered):
+        common = {
+            "campaign": "recovery",
+            "config_fingerprint": "fixed",
+            "code_version": "v1",
+            "run_id": "restart",
+        }
+
+        def record(ts, payload):
+            return {
+                "ts": ts,
+                "metric": "shadow_validation",
+                "payload": {**common, **payload},
+            }
+
+        close = {
+            "event": "shadow_trade_closed",
+            "trade_uid": "restored",
+            "symbol": "XAU/USDT",
+            "exit_reason": "HARD_SL",
+            "pnl_percent": -3,
+            "pnl_usd": -3,
+            "fees_usd": 0.1,
+            "equity_before_usd": 100,
+            "equity_after_usd": 97,
+            "equity_curve_source": "simulated_wallet_settlement",
+            **changes,
+        }
+        records = [
+            record(close_ts, close),
+            record(
+                "2026-09-25T00:15:00Z",
+                {
+                    "event": "shadow_trade_closed",
+                    "trade_uid": "strategy",
+                    "symbol": "BTC/USDT",
+                    "open_time": "2026-09-25T00:06:00Z",
+                    "pnl_percent": 1,
+                    "pnl_usd": 1,
+                    "fees_usd": 0.1,
+                    "equity_before_usd": 97,
+                    "equity_after_usd": 98,
+                    "equity_curve_source": "simulated_wallet_settlement",
+                },
+            ),
+            # Deliberately unordered; neither another run nor the first file row
+            # defines this run's earliest selected event.
+            record(
+                "2026-09-24T00:00:00Z",
+                {"event": "config_snapshot", "run_id": "old"},
+            ),
+            record("2026-09-25T00:01:00Z", {"event": "config_snapshot"}),
+            record("2026-09-25T00:00:00Z", {"event": "scan_cycle"}),
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "metrics.jsonl"
+            path.write_text(
+                "\n".join(json.dumps(row) for row in records), encoding="utf-8"
+            )
+            summary = build_summary(path, campaign="recovery")
+        strategy = summary["shadow_trades"]
+        gaps = summary["recovery_gap"]
+        self.assertEqual(strategy["closed"], 1 if recovered else 2)
+        self.assertEqual(strategy["total_pnl_usd"], 1 if recovered else -2)
+        self.assertEqual(strategy["winrate_pct"], 100 if recovered else 50)
+        self.assertEqual(strategy["expectancy_pct"], 1 if recovered else -1)
+        self.assertEqual(strategy["expectancy_usd"], 1 if recovered else -1)
+        self.assertEqual(strategy["profit_factor"], None if recovered else 0.3333)
+        self.assertEqual(gaps["closed"], int(recovered))
+        self.assertEqual(gaps["total_pnl_usd"], -3 if recovered else 0)
+        self.assertEqual(gaps["symbols"], ["XAU/USDT"] if recovered else [])
+        self.assertEqual(strategy["account_return_pct"], -2)
+        self.assertEqual(strategy["max_drawdown_pct"], 3)
+        self.assertEqual(strategy["equity_curve_status"], "COMPLETE")
+        warning = "1 closes settled after a restart/recovery gap; excluded from strategy metrics"
+        markdown = render_markdown(summary)
+        if recovered:
+            self.assertIn(warning, summary["integrity"]["warnings"])
+            self.assertIn(warning, markdown)
+            self.assertIn(
+                "Recovery-gap closes: 1 | net PnL USD: -3.0 | symbols: XAU/USDT",
+                markdown,
+            )
+        else:
+            self.assertNotIn(warning, summary["integrity"]["warnings"])
+
+    def test_explicit_recovery_gap_without_open_time_is_separated(self):
+        self._assert_recovery_bucket(
+            {"exit_reason": "RECOVERY_GAP"}, "2026-09-25T00:10:01Z", True
+        )
+
+    def test_restored_close_within_300_seconds_is_separated(self):
+        for timestamp in (
+            "2026-09-25T00:00:00Z",
+            "2026-09-25T00:02:00Z",
+            "2026-09-25T00:05:00Z",
+        ):
+            with self.subTest(timestamp=timestamp):
+                self._assert_recovery_bucket(
+                    {"open_time": "2026-09-24T23:59:59Z"}, timestamp, True
+                )
+
+    def test_restored_close_after_300_seconds_stays_in_strategy(self):
+        self._assert_recovery_bucket(
+            {"open_time": "2026-09-24T23:59:59Z"}, "2026-09-25T00:05:01Z", False
+        )
+
+    def test_trade_opened_in_same_run_stays_in_strategy(self):
+        for opened in ("2026-09-25T00:00:00Z", "2026-09-25T00:01:00Z"):
+            with self.subTest(opened=opened):
+                self._assert_recovery_bucket(
+                    {"open_time": opened}, "2026-09-25T00:02:00Z", False
+                )
+
+    def test_legacy_close_without_open_time_stays_in_strategy(self):
+        self._assert_recovery_bucket({}, "2026-09-25T00:02:00Z", False)
+
+    def test_missing_run_id_or_invalid_open_time_is_not_inferred(self):
+        for changes in (
+            {"open_time": "invalid"},
+            {"open_time": "2026-09-24T23:59:59Z", "run_id": None},
+        ):
+            with self.subTest(changes=changes):
+                self._assert_recovery_bucket(changes, "2026-09-25T00:02:00Z", False)
+
+
 class ShadowTradeIdentityTests(unittest.TestCase):
     def test_emitted_identity_survives_reemission_and_state_reload(self):
         for order_id in ("entry-order-1", None):
@@ -186,6 +347,14 @@ class ShadowTradeIdentityTests(unittest.TestCase):
                 ]
                 records[1]["payload"].update(
                     entry=2.0, exit=3.0, pnl_usd=1.0, pnl_percent=1.0
+                )
+                records.insert(
+                    0,
+                    {
+                        "ts": "2026-09-24T21:00:00+00:00",
+                        "metric": "shadow_validation",
+                        "payload": {**payloads[0], "event": "config_snapshot"},
+                    },
                 )
                 with tempfile.TemporaryDirectory() as tmpdir:
                     path = Path(tmpdir) / "runtime_metrics.jsonl"
