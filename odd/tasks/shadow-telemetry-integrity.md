@@ -118,3 +118,7 @@ for close events and recorded filter decisions. Observational only: no trading d
   shadow es el que dara los datos para entrenar a real me entiendes la idea"
 - L16: T8 implemented; full suite 1571 OK (one earlier run had a transient tempdir-cleanup error
   in the unrelated data-service test, green on rerun and 3/3 isolated).
+- L17: T8 commit 9c1828a; independent verify PASS (A/B probes base vs candidate: flag off 24
+  scenarios identical, SHADOW flag on equals REAL, REAL unchanged, hard SL priority intact,
+  fingerprint changes, 83 tests, chaos 8/8, recovery 3/3). The next campaign with the flag on must
+  use a new campaign name; it is not comparable with earlier SHADOW windows.
