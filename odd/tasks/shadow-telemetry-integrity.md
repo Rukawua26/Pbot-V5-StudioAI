@@ -92,3 +92,8 @@ for close events and recorded filter decisions. Observational only: no trading d
   trades closed at the first available price beyond the stop (fidelity defect, SHADOW only).
 - L12: User decision: "Simplificar: deduplicar solo por trade_uid" (legacy events counted as-is
   with a warning). S1 rewritten accordingly.
+- L13: User declined a second native recovery (review-5b76c8c197b3e64f stays escalated). Commits
+  2e13155 (uid-only dedup), 8d780e4 (RECOVERY_GAP separation), f3e67c4 (stop/cost tool),
+  7b42d8b (no trade_uid without order id or open_time, verifier finding). Independent
+  re-verification with own probes on 878d7c1..7b42d8b: PASS S1, S2, S4, S6 (tool), S7; 140 tests,
+  lint, contracts, smoke OK; real report 6 closes, -13.9043. Full-data S6 run in progress.
