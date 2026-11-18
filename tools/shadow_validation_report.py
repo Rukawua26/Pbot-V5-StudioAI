@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Report SHADOW trades by UID, raw legacy IDs, or the original timestamp fallback."""
+"""Report SHADOW trades by exact trade_uid; count legacy closes without deduplication."""
 
 from __future__ import annotations
 
@@ -236,45 +236,17 @@ def _filter_metrics(filters: list[dict[str, Any]]) -> dict[str, Any]:
 def _deduplicate_trades(
     trades: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], int]:
-    """Prefer UIDs before legacy records so aliases can never bridge distinct UIDs."""
-    seen_uids, legacy_ids, uid_aliases = set(), set(), set()
-    uid_econ, legacy_fallback_keys = set(), set()
+    """Keep the first close per non-empty UID and every legacy close."""
+    seen_uids: set[str] = set()
     unique: list[dict[str, Any]] = []
     duplicates = 0
-    for trade in sorted(
-        trades, key=lambda t: not str(t.get("trade_uid") or "").strip()
-    ):
-        uid = str(trade.get("trade_uid") or "").strip()
-        symbol = str(trade.get("symbol") or "").strip()
-        fields = ("trade_instance_id", "entry_client_order_id")
-        ids = {
-            str(trade.get(field) or "").strip()
-            for field in (fields if uid else (*fields, "trade_key"))
-        } - {"", symbol}
-        nums = tuple(_finite(trade.get(f)) for f in ("entry", "exit", "pnl_usd"))
-        econ = (trade.get("campaign"), symbol, trade.get("side"), *nums)
+    for trade in trades:
+        uid = trade.get("trade_uid")
         if uid:
-            duplicate = uid in seen_uids
+            if uid in seen_uids:
+                duplicates += 1
+                continue
             seen_uids.add(uid)
-            uid_aliases.update(ids)
-            if None not in nums:
-                uid_econ.add(econ)
-        else:
-            fallback = tuple(
-                trade.get(f)
-                for f in ("campaign", "run_id", "symbol", "side", "_event_ts")
-            )
-            duplicate = (
-                bool(ids & legacy_ids or ids & uid_aliases)
-                if ids
-                else (fallback in legacy_fallback_keys or econ in uid_econ)
-            )
-            legacy_ids.update(ids)
-            if not ids:
-                legacy_fallback_keys.add(fallback)
-        if duplicate:
-            duplicates += 1
-            continue
         unique.append(trade)
     return unique, duplicates
 
@@ -342,6 +314,7 @@ def build_summary(
     filters = [event for event in payloads if event.get("event") == "filter_decision"]
     trade_events = [event for event in payloads if event.get("event") == "shadow_trade_closed"]
     trades, duplicate_trades = _deduplicate_trades(trade_events)
+    legacy_trades = sum(not event.get("trade_uid") for event in trade_events)
     fvg_cycles = [event for event in payloads if event.get("event") == "fvg_cycle"]
     scan_cycles = [event for event in payloads if event.get("event") == "scan_cycle"]
     config_snapshots = [event for event in payloads if event.get("event") == "config_snapshot"]
@@ -363,6 +336,10 @@ def build_summary(
         )
     if duplicate_trades:
         warnings.append(f"deduplicated {duplicate_trades} repeated trade close events")
+    if legacy_trades:
+        warnings.append(
+            f"{legacy_trades} legacy close events without trade_uid: duplicates cannot be detected"
+        )
     if not trades:
         warnings.append("no closed SHADOW trades; economic conclusions are unavailable")
 
@@ -451,6 +428,7 @@ def build_summary(
             "mixed_identities": len(identities) > 1,
             "runs": len(selected_run_ids),
             "duplicate_trade_events": duplicate_trades,
+            "legacy_trade_events": legacy_trades,
             "warnings": warnings,
         },
         "conclusion": dominant_problem,

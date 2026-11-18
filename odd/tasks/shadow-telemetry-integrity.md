@@ -3,12 +3,13 @@ Make SHADOW campaign telemetry trustworthy before any strategy decision: unique 
 for close events and recorded filter decisions. Observational only: no trading decision changes.
 
 ## Specs
-- S1: Every `shadow_trade_closed` event carries a stable identity unique per trade (not the bare
-  symbol). `tools/shadow_validation_report.py` deduplicates by that identity exactly: repeated
-  emissions of one trade collapse, distinct trades of the same symbol never collapse. Legacy events
-  without it keep the current conservative fallback. Evidence: two distinct XRP/USDT closes
-  (+1.66 and -2.30 USD) in `consolidation_baseline_v3` were collapsed because
-  `trade_instance_id` fell back to `trade_key` == symbol.
+- S1: Every `shadow_trade_closed` event carries `trade_uid`, a stable identity unique per trade
+  (not the bare symbol). `tools/shadow_validation_report.py` deduplicates exactly by identical
+  `trade_uid` and nothing else. Legacy events without `trade_uid` are never deduplicated; the
+  report states how many there are and that duplicates cannot be detected among them (user
+  decision L12). Evidence: two distinct XRP/USDT closes (+1.66 and -2.30 USD) in
+  `consolidation_baseline_v3` were collapsed because `trade_instance_id` fell back to `trade_key`
+  == symbol.
 - S2: `filter_decision` SHADOW validation events are actually written. Evidence: 342 `scan_cycle`
   and 6 `shadow_trade_closed` events but zero `filter_decision` events in
   `logs/runtime_metrics.jsonl`, although `core/signals/filters.py:1085` calls
@@ -84,3 +85,10 @@ for close events and recorded filter decisions. Observational only: no trading d
   whole net loss (-0.49 R / -0.39 R) is execution cost. Non-blocking follow-up: trade_uid fallback
   without order id and open_time is not unique (core/shadow_validation.py:202).
 - L10: "si eso tres puntos hay que darle la atencion adecuada la que necesiten te autorizo"
+- L11: Recovered lineage review-5b76c8c197b3e64f (actor miguel). It found 5 more dedup findings;
+  bounded correction 2345499 (176 lines, 19 tests OK, real report unchanged). Targeted validator
+  rejected it again: second escalation. Each heuristic for legacy events (no trade_uid) opens new
+  edge cases. S7 root cause: SHADOW stops are local checks; after ~17 h downtime the two restored
+  trades closed at the first available price beyond the stop (fidelity defect, SHADOW only).
+- L12: User decision: "Simplificar: deduplicar solo por trade_uid" (legacy events counted as-is
+  with a warning). S1 rewritten accordingly.

@@ -198,9 +198,11 @@ class ShadowTradeIdentityTests(unittest.TestCase):
                 self.assertEqual(summary["shadow_trades"]["total_pnl_usd"], 2.0)
                 self.assertEqual(summary["integrity"]["duplicate_trade_events"], 1)
 
-    def _assert_closes(self, payloads, closed, pnl, reverse=True):
+    def _assert_closes(self, payloads, closed, pnl, legacy=0, reverse=True):
         if reverse:
-            self._assert_closes(list(reversed(payloads)), closed, pnl, reverse=False)
+            self._assert_closes(
+                list(reversed(payloads)), closed, pnl, legacy, reverse=False
+            )
         payload = {
             "event": "shadow_trade_closed",
             "symbol": "XRP/USDT",
@@ -234,56 +236,75 @@ class ShadowTradeIdentityTests(unittest.TestCase):
         self.assertEqual(
             summary["integrity"]["duplicate_trade_events"], len(payloads) - closed
         )
-
-    def test_report_distinct_uids_never_merge_through_shared_alias(self):
-        for field in ("trade_instance_id", "entry_client_order_id", "trade_key"):
-            rows = [{"trade_uid": uid, field: "k1"} for uid in ("a", "b", "a")]
-            self._assert_closes(rows, 2, 2.0)
-            if field != "trade_key":
-                self._assert_closes([*rows, {field: "k1"}], 2, 2.0)
-
-    def test_report_preserves_raw_legacy_prefixes(self):
-        for field in ("trade_instance_id", "entry_client_order_id", "trade_key"):
-            self._assert_closes([{field: "entry:k1"}, {field: "k1"}], 2, 2.0)
-            self._assert_closes(
-                [{"trade_uid": "new", field: "entry:k1"}, {field: "k1"}], 2, 2.0
+        self.assertEqual(summary["integrity"]["legacy_trade_events"], legacy)
+        warning = f"{legacy} legacy close events without trade_uid: duplicates cannot be detected"
+        if legacy:
+            self.assertIn(warning, summary["integrity"]["warnings"])
+            self.assertIn(warning, render_markdown(summary))
+        else:
+            self.assertFalse(
+                any(
+                    "legacy close events" in w for w in summary["integrity"]["warnings"]
+                )
             )
 
-    def test_report_legacy_aliases_share_one_namespace(self):
-        for field in ("trade_instance_id", "entry_client_order_id"):
-            self._assert_closes([{"trade_key": "k1"}, {field: "k1"}], 1, 1.0)
-
-    def test_report_legacy_fallback_preserves_full_timestamp_and_run(self):
-        first = {"_event_ts": "2026-09-24T22:00:00+00:00", "run_id": "a"}
+    def test_report_deduplicates_identical_uids_only(self):
+        self._assert_closes([{"trade_uid": "a"}, {"trade_uid": "a"}], 1, 1.0)
         self._assert_closes(
             [
-                first,
-                {**first, "_event_ts": "2026-09-24T22:00:01+00:00"},
-                {**first, "run_id": "b"},
-                first,
-            ],
-            3,
-            3.0,
-        )
-
-    def test_report_deduplicates_upgrade_replays(self):
-        for field in ("trade_instance_id", "entry_client_order_id"):
-            self._assert_closes(
-                [
-                    {"trade_key": "entry:k1"},
-                    {"trade_uid": "new", field: "entry:k1"},
-                ],
-                1,
-                1.0,
-            )
-        self._assert_closes(
-            [
-                {"trade_instance_id": "XRP/USDT"},
-                {"trade_uid": "new", "entry": "2.0", "exit": 3.0, "pnl_usd": "1.0"},
+                {"trade_uid": "a"},
+                {
+                    "trade_uid": "a",
+                    "symbol": "BTC/USDT",
+                    "entry_client_order_id": "different-order",
+                    "entry": 100,
+                    "exit": 200,
+                    "pnl_usd": 9,
+                    "_event_ts": "2026-09-28T00:00:00+00:00",
+                },
             ],
             1,
             1.0,
+            reverse=False,
         )
+
+    def test_report_distinct_uids_never_merge(self):
+        common = {
+            "trade_instance_id": "k1",
+            "entry_client_order_id": "k1",
+            "trade_key": "k1",
+            "_event_ts": "2026-09-24T22:00:00+00:00",
+        }
+        for uid in ("b", "entry:a", " a", "A"):
+            with self.subTest(uid=uid):
+                self._assert_closes(
+                    [{**common, "trade_uid": "a"}, {**common, "trade_uid": uid}],
+                    2,
+                    2.0,
+                )
+
+    def test_report_counts_identical_legacy_events_and_warns(self):
+        for uid in (None, ""):
+            for field in ("trade_instance_id", "entry_client_order_id", "trade_key"):
+                with self.subTest(uid=uid, field=field):
+                    legacy = {
+                        "trade_uid": uid,
+                        field: "entry:k1",
+                        "_event_ts": "2026-09-24T22:00:00+00:00",
+                    }
+                    self._assert_closes([legacy, legacy], 2, 2.0, legacy=2)
+        self._assert_closes([{}, {}], 2, 2.0, legacy=2)
+
+    def test_report_never_cross_matches_legacy_and_uid_events(self):
+        for field in ("trade_instance_id", "entry_client_order_id", "trade_key"):
+            with self.subTest(field=field):
+                legacy = {field: "entry:k1"}
+                self._assert_closes(
+                    [legacy, {**legacy, "trade_uid": "entry:k1"}, legacy],
+                    3,
+                    3.0,
+                    legacy=2,
+                )
 
 
 class ShadowValidationReportTests(unittest.TestCase):
@@ -335,7 +356,7 @@ class ShadowValidationReportTests(unittest.TestCase):
                         "config_fingerprint": "fixed",
                         "code_version": "code-4",
                         "event": "shadow_trade_closed",
-                        "entry_client_order_id": "duplicate-order-1",
+                        "trade_uid": "duplicate-order-1",
                         "trade_key": "BTC/USDT|BUY|1",
                         "pnl_percent": 1.0,
                         "pnl_usd": 0.1,
@@ -351,52 +372,8 @@ class ShadowValidationReportTests(unittest.TestCase):
             summary = build_summary(path)
 
         self.assertEqual(summary["shadow_trades"]["closed"], 1)
+        self.assertEqual(summary["shadow_trades"]["total_pnl_usd"], 0.1)
         self.assertEqual(summary["integrity"]["duplicate_trade_events"], 1)
-
-    def test_report_keeps_distinct_trades_sharing_symbol_trade_key(self):
-        def close(ts, entry, exit_price, pnl_usd):
-            return {
-                "ts": ts,
-                "metric": "shadow_validation",
-                "payload": {
-                    "campaign": "same-symbol",
-                    "config_fingerprint": "fixed",
-                    "code_version": "code-5",
-                    "event": "shadow_trade_closed",
-                    "symbol": "XRP/USDT",
-                    "side": "BUY",
-                    "trade_key": "XRP/USDT",
-                    "trade_instance_id": "XRP/USDT",
-                    "entry": entry,
-                    "exit": exit_price,
-                    "pnl_percent": pnl_usd,
-                    "pnl_usd": pnl_usd,
-                    "fees_usd": 0.01,
-                },
-            }
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            path = Path(tmpdir) / "runtime_metrics.jsonl"
-            records = [
-                close("2026-09-24T21:58:21+00:00", 1.532, 1.5423, 1.66),
-                close("2026-09-25T19:03:29+00:00", 1.57, 1.5651, -2.30),
-                close("2026-09-25T19:03:30+00:00", 1.57, 1.5651, -2.30),
-                close("2026-09-26T00:00:00+00:00", 1.57, 1.5651, -2.30),
-                close("2026-09-27T00:00:00+00:00", 2, 3, 1),
-                close("2026-09-27T00:00:01+00:00", 2.0, 3.0, 1.0),
-                close("2026-09-28T00:00:00+00:00", None, None, -1.0),
-                close("2026-09-28T00:00:01+00:00", None, None, -1.0),
-            ]
-            records[2]["payload"]["entry_client_order_id"] = "order-2"
-            path.write_text(
-                "\n".join(json.dumps(record) for record in records), encoding="utf-8"
-            )
-
-            summary = build_summary(path)
-
-        self.assertEqual(summary["shadow_trades"]["closed"], 8)
-        self.assertEqual(summary["shadow_trades"]["total_pnl_usd"], -5.24)
-        self.assertEqual(summary["integrity"]["duplicate_trade_events"], 0)
 
     def test_invalid_trade_results_do_not_satisfy_minimum_sample(self):
         with tempfile.TemporaryDirectory() as tmpdir:
