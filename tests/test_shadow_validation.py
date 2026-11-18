@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -120,6 +121,122 @@ class ShadowValidationMetricTests(unittest.TestCase):
         self.assertEqual(payload["fees_usd"], 0.25)
 
 
+class ShadowTradeIdentityTests(unittest.TestCase):
+    def test_emitted_identity_survives_reemission_and_state_reload(self):
+        for order_id in ("entry-order-1", None):
+            with self.subTest(order_id=order_id):
+                trade = {
+                    "symbol": "XRP/USDT",
+                    "trade_key": "XRP/USDT",
+                    "side": "BUY",
+                    "is_shadow": True,
+                    "entry": 2,
+                    "open_time": "2026-09-24T21:58:21.123456+00:00",
+                    "entry_client_order_id": order_id,
+                }
+                original = dict(trade)
+                reloaded = {
+                    **trade,
+                    "entry": 2.0,
+                    "open_time": datetime.fromisoformat(trade["open_time"]),
+                }
+                distinct = {
+                    **trade,
+                    "entry_client_order_id": "entry-order-2" if order_id else None,
+                    "open_time": "2026-09-24T21:58:21.123457+00:00",
+                }
+                with (
+                    patch.object(
+                        shadow_validation.Config, "SHADOW_VALIDATION_ENABLED", True
+                    ),
+                    patch("core.shadow_validation.append_runtime_metric") as append,
+                ):
+                    for item in (trade, reloaded, distinct):
+                        shadow_validation.emit_shadow_trade_closed(
+                            item, "MANUAL", 3, 1, 1, -0.5, 2, "MANUAL"
+                        )
+
+                self.assertEqual(trade, original)
+                self.assertEqual(append.call_count, 3)
+                payloads = [call.args[1] for call in append.call_args_list]
+                uid = payloads[0].get("trade_uid")
+                self.assertTrue(uid)
+                self.assertNotEqual(uid, trade["symbol"])
+                self.assertEqual(uid, payloads[1].get("trade_uid"))
+                self.assertNotEqual(uid, payloads[2].get("trade_uid"))
+                for payload, item in zip(payloads, (trade, reloaded, distinct)):
+                    self.assertEqual(
+                        payload["trade_instance_id"],
+                        item["entry_client_order_id"] or item["trade_key"],
+                    )
+                records = [
+                    {
+                        "ts": ts,
+                        "metric": "shadow_validation",
+                        "payload": payload,
+                    }
+                    for ts, payload in zip(
+                        (
+                            "2026-09-24T22:00:00+00:00",
+                            "2026-09-26T23:01:00+00:00",
+                            "2026-09-24T22:00:01+00:00",
+                        ),
+                        payloads,
+                    )
+                ]
+                records[1]["payload"].update(
+                    entry=2.0, exit=3.0, pnl_usd=1.0, pnl_percent=1.0
+                )
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    path = Path(tmpdir) / "runtime_metrics.jsonl"
+                    path.write_text(
+                        "\n".join(json.dumps(record) for record in records),
+                        encoding="utf-8",
+                    )
+                    summary = build_summary(path)
+                self.assertEqual(summary["shadow_trades"]["closed"], 2)
+                self.assertEqual(summary["shadow_trades"]["total_pnl_usd"], 2.0)
+                self.assertEqual(summary["integrity"]["duplicate_trade_events"], 1)
+
+    def test_report_prefers_exact_trade_uid_over_legacy_identity_and_economics(self):
+        payload = {
+            "event": "shadow_trade_closed",
+            "symbol": "XRP/USDT",
+            "side": "BUY",
+            "trade_uid": "trade-a",
+            "trade_instance_id": "legacy-id",
+            "entry": 2,
+            "exit": 3,
+            "pnl_usd": 1,
+            "pnl_percent": 1,
+        }
+        payloads = [
+            payload,
+            {**payload, "trade_instance_id": "other-id", "pnl_usd": 9},
+            {**payload, "trade_uid": "trade-b"},
+            {**payload, "trade_uid": "", "trade_instance_id": "trade-a"},
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "runtime_metrics.jsonl"
+            path.write_text(
+                "\n".join(
+                    json.dumps(
+                        {
+                            "ts": f"2026-09-{24 + index}T22:00:00+00:00",
+                            "metric": "shadow_validation",
+                            "payload": item,
+                        }
+                    )
+                    for index, item in enumerate(payloads)
+                ),
+                encoding="utf-8",
+            )
+            summary = build_summary(path)
+        self.assertEqual(summary["shadow_trades"]["closed"], 3)
+        self.assertEqual(summary["shadow_trades"]["total_pnl_usd"], 3.0)
+        self.assertEqual(summary["integrity"]["duplicate_trade_events"], 1)
+
+
 class ShadowValidationReportTests(unittest.TestCase):
     def test_report_aggregates_equivalent_runs_in_same_campaign_identity(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -186,6 +303,50 @@ class ShadowValidationReportTests(unittest.TestCase):
 
         self.assertEqual(summary["shadow_trades"]["closed"], 1)
         self.assertEqual(summary["integrity"]["duplicate_trade_events"], 1)
+
+    def test_report_keeps_distinct_trades_sharing_symbol_trade_key(self):
+        def close(ts, entry, exit_price, pnl_usd):
+            return {
+                "ts": ts,
+                "metric": "shadow_validation",
+                "payload": {
+                    "campaign": "same-symbol",
+                    "config_fingerprint": "fixed",
+                    "code_version": "code-5",
+                    "event": "shadow_trade_closed",
+                    "symbol": "XRP/USDT",
+                    "side": "BUY",
+                    "trade_key": "XRP/USDT",
+                    "trade_instance_id": "XRP/USDT",
+                    "entry": entry,
+                    "exit": exit_price,
+                    "pnl_percent": pnl_usd,
+                    "pnl_usd": pnl_usd,
+                    "fees_usd": 0.01,
+                },
+            }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "runtime_metrics.jsonl"
+            records = [
+                close("2026-09-24T21:58:21+00:00", 1.532, 1.5423, 1.66),
+                close("2026-09-25T19:03:29+00:00", 1.57, 1.5651, -2.30),
+                close("2026-09-25T19:03:30+00:00", 1.57, 1.5651, -2.30),
+                close("2026-09-26T00:00:00+00:00", 1.57, 1.5651, -2.30),
+                close("2026-09-27T00:00:00+00:00", 2, 3, 1),
+                close("2026-09-27T00:00:01+00:00", 2.0, 3.0, 1.0),
+                close("2026-09-28T00:00:00+00:00", None, None, -1.0),
+                close("2026-09-28T00:00:01+00:00", None, None, -1.0),
+            ]
+            records[2]["payload"]["entry_client_order_id"] = "order-2"
+            path.write_text(
+                "\n".join(json.dumps(record) for record in records), encoding="utf-8"
+            )
+
+            summary = build_summary(path)
+
+        self.assertEqual(summary["shadow_trades"]["closed"], 5)
+        self.assertEqual(summary["integrity"]["duplicate_trade_events"], 3)
 
     def test_invalid_trade_results_do_not_satisfy_minimum_sample(self):
         with tempfile.TemporaryDirectory() as tmpdir:

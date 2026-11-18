@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Build a campaign-safe report from SHADOW runtime telemetry."""
+"""Build a campaign-safe SHADOW report, deduping trade_uid exactly when present.
+
+Legacy events retain conservative identity/economic-and-minute deduplication.
+"""
 
 from __future__ import annotations
 
@@ -234,30 +237,45 @@ def _filter_metrics(filters: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _deduplicate_trades(trades: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
-    """Deduplicate trades using a unique identity, NOT just trade_key/symbol."""
-    seen: set[str] = set()
+    """Prefer explicit trade_uid; only legacy events use heuristic identities."""
+    seen: set[tuple[str, str]] = set()
     unique: list[dict[str, Any]] = []
     duplicates = 0
     for trade in trades:
-        # Prefer trade_instance_id as unique identity
-        uid = str(trade.get("trade_instance_id") or trade.get("entry_client_order_id") or trade.get("trade_key") or "").strip()
-        if not uid:
-            # Fallback: deterministic composite key
-            parts = [
-                str(trade.get("campaign") or ""),
-                str(trade.get("run_id") or ""),
-                str(trade.get("symbol") or ""),
-                str(trade.get("side") or ""),
-                str(trade.get("_event_ts") or ""),
-            ]
-            uid = "|".join(parts)
-        if not uid or uid in seen:
-            if uid:
-                duplicates += 1
-            else:
-                unique.append(trade)  # no identity: keep but don't dedup
+        uid = trade.get("trade_uid")
+        if isinstance(uid, str) and uid:
+            # Keep explicit identities separate from legacy heuristic keys.
+            key = ("trade_uid", uid)
+        else:
+            # Legacy emitters used the bare symbol as trade_instance_id.
+            symbol = str(trade.get("symbol") or "").strip()
+            uid = ""
+            for field in ("trade_instance_id", "entry_client_order_id", "trade_key"):
+                candidate = str(trade.get(field) or "").strip()
+                if candidate:
+                    uid = "" if candidate == symbol else candidate
+                    break
+            if not uid:
+                # Preserve the conservative economic-and-minute fallback.
+                ts = _parse_ts(trade.get("_event_ts"))
+                nums = [
+                    _finite(trade.get(f))
+                    for f in ("entry", "exit", "pnl_usd", "pnl_percent")
+                ]
+                uid = repr(
+                    (
+                        trade.get("campaign"),
+                        symbol,
+                        trade.get("side"),
+                        [None if n is None else round(n, 10) for n in nums],
+                        ts and int(ts.timestamp() // 60),
+                    )
+                )
+            key = ("legacy", uid)
+        if key in seen:
+            duplicates += 1
             continue
-        seen.add(uid)
+        seen.add(key)
         unique.append(trade)
     return unique, duplicates
 

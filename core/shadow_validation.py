@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from config import Config
 from core.runtime_metrics import append_runtime_metric
+from core.time_utils import parse_datetime_utc
 
 
 def _is_working_tree_dirty() -> bool:
@@ -191,6 +192,31 @@ def emit_filter_decision(
     )
 
 
+def _trade_uid(trade: Mapping[str, Any]) -> str:
+    """Identify the persisted entry, never the close's timestamp or economics."""
+    order_id = str(trade.get("entry_client_order_id") or "").strip()
+    if order_id and order_id != str(trade.get("symbol") or "").strip():
+        return f"entry:{order_id}"
+    # Older active states have no client order ID. open_time survives storage
+    # as ISO text and reloads as datetime; normalize both before hashing.
+    opened = trade.get("open_time")
+    if opened:
+        try:
+            opened = parse_datetime_utc(opened).isoformat()
+        except (TypeError, ValueError):
+            opened = str(opened)
+    identity = json.dumps(
+        [
+            str(trade.get("symbol") or ""),
+            str(trade.get("side") or ""),
+            opened,
+            _optional_float(trade.get("entry")),
+        ],
+        separators=(",", ":"),
+    )
+    return "open:" + hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+
 def emit_shadow_trade_closed(
     trade: Mapping[str, Any],
     reason: str,
@@ -233,6 +259,7 @@ def emit_shadow_trade_closed(
                 if equity_before_usd is not None and equity_after_usd is not None
                 else None
             ),
+            "trade_uid": _trade_uid(trade),
             "trade_key": str(trade.get("trade_key") or ""),
             "trade_instance_id": str(
                 trade.get("entry_client_order_id") or trade.get("trade_key") or ""

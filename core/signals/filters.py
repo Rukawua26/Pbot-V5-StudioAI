@@ -1,3 +1,4 @@
+import logging
 from datetime import UTC
 
 from config import Config
@@ -451,6 +452,30 @@ def _apply_ema_alignment_filter(
 
 
 def _apply_entry_filters_and_adjust_prob(
+    bot, symbol, symbol_raw, df_main, audit_signal, prob_final, ctx, vol_rel, votos=None
+):
+    result = _evaluate_entry_filters_and_adjust_prob(
+        bot, symbol, symbol_raw, df_main, audit_signal, prob_final, ctx, vol_rel, votos
+    )
+    prob_final, filter_passed, filter_reason, ctx = result
+    # Observe every returned decision, including TTF's early exits, exactly once.
+    try:
+        emit_filter_decision(
+            symbol, audit_signal, filter_passed, filter_reason, prob_final, ctx
+        )
+    except Exception as error:
+        # Telemetry is observational: neither it nor its error log may alter the scan.
+        try:
+            bot.log(f"⚠️ {symbol}: filter decision telemetry error (ignorado): {error}")
+        except Exception as log_error:
+            # logging never raises from a handler (Handler.handleError), unlike print.
+            logging.getLogger(__name__).warning(
+                f"⚠️ {symbol}: filter decision telemetry error: {error}; log: {log_error}"
+            )
+    return result
+
+
+def _evaluate_entry_filters_and_adjust_prob(
     bot, symbol, symbol_raw, df_main, audit_signal, prob_final, ctx, vol_rel, votos=None
 ):
     # Bypass para la estrategia determinista Triple Timeframe (1H / 5M / 1M)
@@ -1082,10 +1107,6 @@ def _apply_entry_filters_and_adjust_prob(
             "cvd_weight": ctx.get("cvd_weight"),
         },
     )
-    emit_filter_decision(
-        symbol, audit_signal, filter_passed, filter_reason, prob_final, ctx
-    )
-
     return prob_final, filter_passed, filter_reason, ctx
 
 
