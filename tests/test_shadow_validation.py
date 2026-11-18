@@ -283,6 +283,25 @@ class ShadowRecoveryGapTests(unittest.TestCase):
 
 
 class ShadowTradeIdentityTests(unittest.TestCase):
+    def test_no_identity_is_claimed_without_order_id_or_open_time(self):
+        trade = {
+            "symbol": "XRP/USDT",
+            "trade_key": "XRP/USDT",
+            "side": "BUY",
+            "is_shadow": True,
+            "entry": 2.0,
+        }
+        with (
+            patch.object(shadow_validation.Config, "SHADOW_VALIDATION_ENABLED", True),
+            patch("core.shadow_validation.append_runtime_metric") as append,
+        ):
+            for _ in range(2):
+                shadow_validation.emit_shadow_trade_closed(
+                    dict(trade), "MANUAL", 3, 1, 1, -0.5, 2, "MANUAL"
+                )
+        payloads = [call.args[1] for call in append.call_args_list]
+        self.assertEqual([p.get("trade_uid") for p in payloads], ["", ""])
+
     def test_emitted_identity_survives_reemission_and_state_reload(self):
         for order_id in ("entry-order-1", None):
             with self.subTest(order_id=order_id):

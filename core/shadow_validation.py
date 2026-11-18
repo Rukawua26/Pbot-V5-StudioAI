@@ -206,9 +206,12 @@ def _trade_uid(trade: Mapping[str, Any]) -> str:
         return f"entry:{order_id}"
     # Older active states have no client order ID. open_time survives storage
     # as ISO text and reloads as datetime; normalize both before hashing.
+    # Without either field no unique identity exists: claim none, so the report
+    # counts the close as legacy instead of merging distinct trades.
     opened = trade.get("open_time")
-    if opened:
-        opened = _normalized_open_time(opened)
+    if not opened:
+        return ""
+    opened = _normalized_open_time(opened)
     identity = json.dumps(
         [
             str(trade.get("symbol") or ""),
