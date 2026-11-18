@@ -82,6 +82,7 @@ class Config(OperationalConfig, StrategyConfig):
     MAX_SHADOW_DIRECTIONAL_TRADES = _env_int("MAX_SHADOW_DIRECTIONAL_TRADES", 3)
 
     # --- Limites de perdida por trade (Fase 1: Torniquete) ---
+    SHADOW_MIRROR_REAL_EXITS = _env_bool("SHADOW_MIRROR_REAL_EXITS", False)
     SHADOW_HARD_SL_PERCENT = _env_float("SHADOW_HARD_SL_PERCENT", -5.0)
     REAL_HARD_SL_PERCENT = _env_float("REAL_HARD_SL_PERCENT", -3.0)
 

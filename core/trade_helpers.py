@@ -265,6 +265,20 @@ def _validate_symbol_entry(bot, symbol: str, is_shadow: bool) -> str | None:
     return None
 
 
+def exit_pnl_policy(trade: dict[str, Any]) -> tuple[bool, float]:
+    """Return the PnL basis and hard-SL floor together, preserving legacy modes."""
+    is_shadow = bool(trade.get("is_shadow", False))
+    simulated = is_shadow or bool(trade.get("simulated_real", False))
+    mirror_real = simulated and Config.SHADOW_MIRROR_REAL_EXITS
+    # Legacy simulated PAPER uses margin PnL but the REAL hard-SL threshold.
+    hard_sl_percent = (
+        Config.SHADOW_HARD_SL_PERCENT
+        if is_shadow and not mirror_real
+        else Config.REAL_HARD_SL_PERCENT
+    )
+    return simulated and not mirror_real, hard_sl_percent
+
+
 def _calculate_pnl_and_metrics(
     trade: dict[str, Any],
     exit_price: float,
@@ -272,6 +286,7 @@ def _calculate_pnl_and_metrics(
     side: str,
 ) -> dict[str, Any]:
     amt = float(trade["amount"])
+    percent_on_margin, _ = exit_pnl_policy(trade)
     pnl_core = _calculate_trade_pnl(
         side=side,
         entry_price=float(trade["entry"]),
@@ -280,9 +295,7 @@ def _calculate_pnl_and_metrics(
         leverage=trade.get("leverage", 1),
         fee_usd=float(fees or 0.0),
         margin_used=trade.get("margin_used"),
-        percent_on_margin=bool(
-            trade.get("is_shadow", False) or trade.get("simulated_real", False)
-        ),
+        percent_on_margin=percent_on_margin,
     )
     pnl_bruto_usd = pnl_core["gross_usd"]
     pnl_neto_usd = pnl_core["net_usd"]

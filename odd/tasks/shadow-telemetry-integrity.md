@@ -27,6 +27,12 @@ for close events and recorded filter decisions. Observational only: no trading d
 - S7: Root cause of SHADOW closes far beyond the HARD SL right after a restart (SNDK -2.89 R,
   XAU -1.47 R, both closed 2026-09-25T17:18:53Z in run 468c23fec2ff); fix if it is a defect.
 
+- S8: With a new flag (default off), SHADOW computes guardian PnL exactly like REAL (percent on
+  notional, threshold REAL_HARD_SL_PERCENT) so SHADOW exits mirror REAL exits ("si que el shadow
+  calcule el hard igual que real ya que el shadow es el que dara los datos para entrenar a real").
+  Default-off behaviour stays identical; REAL behaviour never changes; the flag is part of the
+  campaign config identity.
+
 ## Tasks
 - T1: S1, route worker, commit: none (repo policy: no commit without explicit request) - DONE:
   `trade_uid` emitted (entry_client_order_id or symbol+side+open_time+entry); report dedupes by it,
@@ -40,6 +46,7 @@ for close events and recorded filter decisions. Observational only: no trading d
 - T5: S5, route parent, commit: none
 - T6: S6, route worker, commit: pending
 - T7: S7, route investigation then worker, commit: pending
+- T8: S8, route worker + gentle-ai-verify (runtime critical: guardian), commit: pending
 - T3: S3, route gentle-ai-verify, commit: none - DONE: re-verification PASS S1, S2, S4
   (hash-identified candidate, 114 tests, probes, report 6 closes).
 
@@ -107,3 +114,7 @@ for close events and recorded filter decisions. Observational only: no trading d
   sync/reconciliation never validate the trigger level; manual positions adopted with +-5%
   (core/bot_wallet_sync.py:818-821); overrides can bypass the risk percent
   (core/trade_entry.py:629-632); no guaranteed realized maximum on gaps.
+- L15: "vamos hacer como recominedas si que el shadow calcule el hard igual que real ya que el
+  shadow es el que dara los datos para entrenar a real me entiendes la idea"
+- L16: T8 implemented; full suite 1571 OK (one earlier run had a transient tempdir-cleanup error
+  in the unrelated data-service test, green on rerun and 3/3 isolated).

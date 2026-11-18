@@ -8,7 +8,7 @@ from core.execution_telemetry import append_execution_event
 from core.kanban_sync import async_actualizar_pnl, async_mover_tarjeta
 from core.runtime_metrics import append_runtime_metric
 from core.time_utils import monotonic_now, parse_datetime_utc, utc_now
-from core.trade_helpers import _calculate_trade_pnl
+from core.trade_helpers import _calculate_trade_pnl, exit_pnl_policy
 from core.trade_state import TradeStatus
 from core.execution_service import _exit_client_order_id
 from tools.strategy import Strategy
@@ -626,7 +626,8 @@ def run_guardian_loop(bot):
                         if curr < t.get("mfe_price", entry_px):
                             t["mfe_price"] = curr
 
-                    # PnL Dinámico
+                    # PnL Dinámico: base y limite salen de la misma politica.
+                    percent_on_margin, max_loss = exit_pnl_policy(t)
                     pnl_core = _calculate_trade_pnl(
                         side=t.get("side", "BUY"),
                         entry_price=float(t.get("entry") or 0.0),
@@ -635,9 +636,7 @@ def run_guardian_loop(bot):
                         leverage=t.get("leverage", 1),
                         fee_rate=Config.VIRTUAL_FEE,
                         margin_used=t.get("margin_used"),
-                        percent_on_margin=bool(
-                            t.get("is_shadow", False) or t.get("simulated_real", False)
-                        ),
+                        percent_on_margin=percent_on_margin,
                     )
                     t["pnl"] = pnl_core["net_pct"]
 
@@ -648,11 +647,6 @@ def run_guardian_loop(bot):
                     # Debe ejecutarse ANTES que cualquier otra lógica de salida (exit engine,
                     # time decay, trailing, price SL) para evitar que trades con PnL peor que
                     # el Hard SL se cierren con otra etiqueta (e.g. TIME_DECAY_ESCAPE_VELOCITY).
-                    max_loss = (
-                        Config.SHADOW_HARD_SL_PERCENT
-                        if t.get("is_shadow", False)
-                        else Config.REAL_HARD_SL_PERCENT
-                    )
                     if t["pnl"] <= max_loss:
                         bot.close_trade(s, f"Hard SL ({max_loss}%)", curr)
                         continue

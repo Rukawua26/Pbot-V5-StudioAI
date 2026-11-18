@@ -66,6 +66,7 @@ def _optional_float(value: Any) -> float | None:
 def _config_values() -> dict[str, Any]:
     names = (
         "PAPER_MODE",
+        "SHADOW_MIRROR_REAL_EXITS",
         "RISK_PER_TRADE_PERCENT",
         "MAX_RISK_USD",
         "MAX_OPEN_TRADES",
@@ -132,6 +133,7 @@ def emit_config_snapshot(bot=None) -> None:
         "config_snapshot",
         {
             "config_values": _config_values(),
+            "shadow_mirror_real_exits": bool(Config.SHADOW_MIRROR_REAL_EXITS),
             "global_market_provider_enabled": bool(
                 getattr(Config, "GLOBAL_MARKET_PROVIDER_ENABLED", False)
             ),

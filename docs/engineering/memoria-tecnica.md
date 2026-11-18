@@ -37,6 +37,38 @@ Fuente versionada para cambios criticos, decisiones de diseno, invariantes y reg
 
 ## Cambios Criticos Registrados
 
+### 2026-11-18 - SHADOW: PnL y Hard SL alineables con REAL
+
+Hallazgo (`odd/tasks/shadow-telemetry-integrity.md`, S8/T8): el guardian calculaba el
+PnL de SHADOW sobre margen (-5% a 10x equivale a ~0.5% de precio), mientras REAL lo
+calcula sobre notional (umbral -3%). SHADOW no reflejaba las salidas de REAL.
+
+Cambios:
+
+- `SHADOW_MIRROR_REAL_EXITS` es opt-in, default `false`. Con `true`, SHADOW y PAPER
+  simulado usan PnL sobre notional y `REAL_HARD_SL_PERCENT`; REAL no cambia.
+- `core/trade_helpers.py:exit_pnl_policy` devuelve juntos la base del PnL y el umbral
+  Hard SL. Lo usan guardian, metricas de cierre y ambos pisos de time decay/flat
+  volatility. El Hard SL sigue siendo la primera salida despues del PnL.
+- Con el flag apagado se conserva cada caso legacy: SHADOW usa margen y umbral
+  SHADOW; PAPER simulado sin `is_shadow` usa margen y umbral REAL.
+- El flag aparece en el snapshot y en la huella de configuracion de campana, para
+  no mezclar muestras con politicas distintas. No cambia colocacion de ordenes,
+  ejecucion, reconciliacion, wallet sync ni sizing de entrada.
+
+Regla preventiva:
+
+- La base del PnL de salida SHADOW y el umbral Hard SL salen de un unico helper;
+  con `SHADOW_MIRROR_REAL_EXITS=true` son iguales a los de REAL.
+
+Validacion: RED observado antes de implementar (base, umbral, snapshot y flag
+inexistente); GREEN: 11 tests nuevos y 72 relacionados OK. Cubren BUY/SELL a -1%
+y -3% de precio, preservacion de REAL y PAPER simulado, prioridad Hard SL, pisos
+en el limite y metricas de cierre sin cambios en USD. Los flags se fijan en los
+tests; el default y los overrides se comprueban sin cargar dotenv. Checks: Ruff lint
+y formato, mypy, guard de pass silenciosos, smoke modular y contratos OK; chaos
+8/8 y recovery drill 3/3 OK (reportes temporales, eliminados tras verificar).
+
 ### 2026-11-03 - Entradas sin reenvio y migracion visible
 
 - `core/execution_service.py`: `create_precision_order` envia la entrada LIMIT IOC una sola vez

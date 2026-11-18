@@ -5,6 +5,7 @@ from typing import Any
 
 from config import Config
 from core.time_utils import parse_datetime_utc, utc_now
+from core.trade_helpers import exit_pnl_policy
 
 
 class ExitEngineV1:
@@ -58,11 +59,7 @@ class ExitEngineV1:
 
         # Defense-in-depth: no cerrar por time decay si el PnL ya super\u00f3 el Hard SL.
         # El Hard SL absoluto debe disparar primero desde el guardian.
-        hard_sl_percent = float(
-            Config.SHADOW_HARD_SL_PERCENT
-            if trade.get("is_shadow", False)
-            else Config.REAL_HARD_SL_PERCENT
-        )
+        _, hard_sl_percent = exit_pnl_policy(trade)
         if pnl_pct <= hard_sl_percent:
             return None
 
@@ -225,11 +222,7 @@ class ExitEngineV1:
 
         # Defense-in-depth: no cerrar por flat volatility si el PnL ya super\u00f3 el Hard SL.
         pnl_pct = float(trade.get("pnl", 0.0))
-        hard_sl_percent = float(
-            Config.SHADOW_HARD_SL_PERCENT
-            if trade.get("is_shadow", False)
-            else Config.REAL_HARD_SL_PERCENT
-        )
+        _, hard_sl_percent = exit_pnl_policy(trade)
         if pnl_pct <= hard_sl_percent:
             return None
 
