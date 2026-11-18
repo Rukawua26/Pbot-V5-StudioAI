@@ -17,13 +17,14 @@ Conservative resolutions of registration ambiguities (fixed before results):
   past the EMA, or an H2 slipped fill outside the prior range, is not tradable.
   H2 level equality is skipped (zero reward/risk). No incomplete timeout window
   is admitted: trades cannot use candles outside their split.
-* Fees follow ttf_backtest: fee * (entry_fill + exit_fill) / initial risk.
+* Gross uses raw prices; cost includes fees plus both sides' slippage.
+  Fees follow ttf_backtest: fee * (entry_fill + exit_fill) / initial risk.
   Slippage is adverse on BOTH sides, including TP (the registration's per-side
   requirement overrides TTF's unslipped limit TP); SL gaps fill at the worse open.
 * Baseline preserves each accepted event's entry time, risk and reward distances,
   mirroring them around its own slipped entry if the seeded direction differs.
-  The next event must wait until BOTH paired trades exit: one position per symbol
-  in either book, with identical events. RNG is reset per hypothesis and split;
+  Only hypothesis exits gate events. Baseline is a paired counterfactual, may
+  overlap, and is NOT an executable single-position book. RNG resets per split;
   symbols use the registration's fixed order, independent of CLI argument order.
 * Bootstrap is an IID trade bootstrap, 10,000 resamples, lower 2.5% quantile
   (linear interpolation), seed 20261103; bounded batches only limit memory.
@@ -157,8 +158,11 @@ def _trade(
             break
         raw_exit = float(close)
     fill = raw_exit * (1 - direction * SLIPPAGE)
-    gross_r = direction * (fill - entry) / risk
-    cost_r = FEE * (entry + fill) / risk
+    raw_entry = float(prices[entry_idx, 0])
+    gross_r = direction * (raw_exit - raw_entry) / risk
+    cost_r = (
+        FEE * (entry + fill) + direction * (entry - raw_entry + raw_exit - fill)
+    ) / risk
     exit_time = times.iloc[j] + (
         pd.Timedelta(minutes=1) if reason == "TIME" else pd.Timedelta(0)
     )
@@ -190,7 +194,7 @@ def backtest_symbol(
     hypothesis: str,
     rng: np.random.Generator | None = None,
 ) -> tuple[list[TTFTrade], list[TTFTrade]]:
-    """Return paired hypothesis/baseline trades, never more than one open in either."""
+    """One hypothesis position; paired counterfactual baseline trades may overlap."""
     if hypothesis not in {"H1", "H2"}:
         raise ValueError("hypothesis must be H1 or H2")
     source = normalize_candles(candles)
@@ -370,6 +374,7 @@ def summarize_hypothesis(
         bootstrap_lower_97_5_r=lower,
         baseline_expectancy_r=baseline_expectancy,
         baseline_trades=len(baseline),
+        baseline_kind="paired_counterfactual",
         per_symbol_expectancy_r=per_symbol,
         same_sign_symbols=int(same_sign),
         explore_expectancy_r=explore_expectancy,
@@ -397,6 +402,9 @@ def summarize_hypothesis(
         }
         summary["verdict"] = "PASS" if all(holdout.values()) else "FAIL"
         summary["acceptance_split"] = "holdout"
+    if not set(SYMBOLS).issubset(t.symbol for t in trades):
+        summary["verdict"] = "DIAGNOSTIC"
+        summary["note"] = "Diagnostic only: incomplete registered eight-symbol universe."
     return summary
 
 
@@ -425,6 +433,7 @@ def print_report(report: dict) -> None:
             f"{hypothesis} trades={row['trades']} WR={row.get('win_rate_pct')}% "
             f"E={row['expectancy_r']}R CI97.5_lower={row['bootstrap_lower_97_5_r']}R "
             f"PF={row.get('profit_factor')} baseline_E={row['baseline_expectancy_r']}R "
+            f"baseline_kind={row['baseline_kind']} "
             f"same_sign={row['same_sign_symbols']}/8 -> {row['verdict']}"
         )
         print(
@@ -449,7 +458,7 @@ def main(argv: list[str] | None = None) -> int:
         nargs="+",
         choices=SYMBOLS,
         default=list(SYMBOLS),
-        help="Registered symbols (default: all eight; fixed registration order)",
+        help="All eight required for acceptance/holdout; subsets are diagnostic only",
     )
     parser.add_argument(
         "--split",
@@ -470,6 +479,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.split == "holdout" and not args.confirm_holdout:
         parser.error("holdout requires --confirm-holdout; it is single-use")
+    if args.split == "holdout" and set(args.symbols) != set(SYMBOLS):
+        print("error: holdout requires all eight registered symbols", file=sys.stderr)
+        return 2
     if args.split == "holdout":
         print(
             "WARNING: Holdout is single-use; run exactly once, only by explicit decision.",

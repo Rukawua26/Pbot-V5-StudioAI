@@ -102,11 +102,12 @@ class HypothesisExecutionTest(unittest.TestCase):
                     )
                     self.assertAlmostEqual(
                         trade.gross_r,
-                        direction * (trade.exit_price - expected_entry) / risk,
+                        direction * (raw_exit - df.loc[100, "open"]) / risk,
                     )
                     self.assertAlmostEqual(
                         trade.cost_r,
-                        0.0005 * (expected_entry + trade.exit_price) / risk,
+                        0.0005 * (expected_entry + trade.exit_price) / risk
+                        + 0.0005 * (df.loc[100, "open"] + raw_exit) / risk,
                     )
                     self.assertAlmostEqual(trade.net_r, trade.gross_r - trade.cost_r)
 
@@ -154,13 +155,19 @@ class HypothesisExecutionTest(unittest.TestCase):
                     risk = abs(trade.entry_price - trade.stop_loss)
                     self.assertAlmostEqual(
                         trade.cost_r,
-                        0.0005 * (trade.entry_price + trade.exit_price) / risk,
+                        0.0005 * (trade.entry_price + trade.exit_price) / risk
+                        + direction
+                        * (trade.entry_price - price + raw_exit - trade.exit_price)
+                        / risk,
                     )
                     self.assertAlmostEqual(
                         trade.net_r,
                         direction * (trade.exit_price - trade.entry_price) / risk
-                        - trade.cost_r,
+                        - 0.0005 * (trade.entry_price + trade.exit_price) / risk,
                     )
+                    if outcome == "TIME":
+                        self.assertEqual(trade.gross_r, 0.0)
+                        self.assertAlmostEqual(trade.net_r, -trade.cost_r)
 
     def test_h2_equal_mid_and_at_or_beyond_levels_or_slipped_beyond(self):
         for price in (100.0, 110.0, 90.0, 111.0, 89.0, 109.99, 90.01):
@@ -245,6 +252,22 @@ class HypothesisExecutionTest(unittest.TestCase):
             self.assertTrue(samples[0], hypothesis)
             for sample in samples[1:]:
                 self.assertEqual(sample, samples[0], hypothesis)
+            actual, baseline = hb.backtest_symbol("BTCUSDT", df, hypothesis)
+            if hypothesis == "H1":
+                self.assertTrue(
+                    any(
+                        b.entry_time < a.exit_time
+                        for a, b in zip(baseline, baseline[1:])
+                    )
+                )
+            report = hb.summarize_hypothesis(actual, baseline, None, "explore")
+            self.assertEqual(report["baseline_kind"], "paired_counterfactual")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                hb.print_report(
+                    {"split": "explore", "hypotheses": {hypothesis: report}}
+                )
+            self.assertIn("baseline_kind=paired_counterfactual", out.getvalue())
 
     def test_baseline_seed_same_events_geometry_and_determinism(self):
         df = candles(12 * 60, 101.0)
@@ -298,6 +321,11 @@ class ReportAndSafetyTest(unittest.TestCase):
         self.assertEqual(report["same_sign_symbols"], 8)
         self.assertEqual(report["criteria"], {str(i): "PASS" for i in range(1, 6)})
         self.assertEqual(report["verdict"], "PASS")
+        subset = hb.summarize_hypothesis(
+            rows[:78] * 2, baseline[:78] * 2, rows, "validate"
+        )
+        self.assertTrue(all(value == "PASS" for value in subset["criteria"].values()))
+        self.assertEqual(subset["verdict"], "DIAGNOSTIC")
         missing = hb.summarize_hypothesis(rows[:13], baseline[:13], rows, "validate")
         self.assertEqual(missing["criteria"]["1"], "FAIL")
         self.assertEqual(missing["criteria"]["4"], "FAIL")
@@ -323,6 +351,29 @@ class ReportAndSafetyTest(unittest.TestCase):
             err.getvalue().endswith(
                 "error: holdout requires --confirm-holdout; it is single-use\n"
             )
+        )
+        load.assert_not_called()
+
+    def test_subset_holdout_refused_before_any_data_read(self):
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(hb, "load_split") as load,
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            code = hb.main(
+                [
+                    "--split",
+                    "holdout",
+                    "--confirm-holdout",
+                    "--symbols",
+                    *hb.SYMBOLS[:6],
+                ]
+            )
+        self.assertEqual(code, 2)
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(
+            err.getvalue(), "error: holdout requires all eight registered symbols\n"
         )
         load.assert_not_called()
 

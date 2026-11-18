@@ -63,20 +63,23 @@ with its own test-first implementation. Everything else is recorded as rejected.
 
 Rerun after a tool defect fix (verifier finding): the coin-flip baseline's exit used to gate the
 next hypothesis event, so the coin changed the hypothesis sample. Only the hypothesis book now
-gates events. Earlier numbers are superseded.
+gates events. Baseline is a paired counterfactual, not an executable single-position book.
+R3 rerun corrects attribution: gross uses raw prices; cost includes fees AND slippage.
+Net, samples and gates are unchanged. Earlier cost attribution is superseded.
 
 | Metric | Explore H1 | Explore H2 | Validate H1 | Validate H2 |
 |---|---:|---:|---:|---:|
 | Trades | 36396 | 51038 | 13768 | 20685 |
 | Winrate % | 40.57 | 30.37 | 39.15 | 26.01 |
 | Expectancy R (net) | -0.4449 | -0.3486 | -0.4912 | -0.3918 |
-| Expectancy R before costs | -0.222 | -0.180 | -0.243 | -0.193 |
-| Avg cost R | 0.223 | 0.169 | 0.248 | 0.199 |
+| Gross expectancy R (before fees + slippage) | 0.0008 | -0.0109 | 0.0052 | 0.0066 |
+| Avg cost R (fees + slippage) | 0.446 | 0.338 | 0.496 | 0.398 |
 | 97.5% bootstrap lower bound R | -0.4543 | -0.3535 | -0.5060 | -0.3995 |
 | Profit factor | 0.338 | 0.142 | 0.290 | 0.102 |
 | Baseline (coin flip) expectancy R | -0.4438 | -0.3371 | -0.4868 | -0.3988 |
 | Negative symbols | 8/8 | 8/8 | 8/8 | 8/8 |
 
 Disposition: H1 and H2 REJECTED (criterion 2 fails in Validate). Holdout not used.
-Neither signal beats a coin flip. About half of the loss is execution cost (~0.2R per trade);
-the rest is negative even before costs, so removing costs would not rescue them.
+Validate H2 is slightly ABOVE its baseline (-0.3918 vs -0.3988R), both negative;
+H1 is below its baseline. Rejection is from criterion 2, not a coin-flip comparison.
+Gross is near zero; fees plus slippage (~0.34-0.50R/trade) dominate the net losses.

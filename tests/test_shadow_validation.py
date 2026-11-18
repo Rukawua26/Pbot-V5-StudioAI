@@ -198,7 +198,7 @@ class ShadowTradeIdentityTests(unittest.TestCase):
                 self.assertEqual(summary["shadow_trades"]["total_pnl_usd"], 2.0)
                 self.assertEqual(summary["integrity"]["duplicate_trade_events"], 1)
 
-    def test_report_prefers_exact_trade_uid_over_legacy_identity_and_economics(self):
+    def test_report_matches_all_identity_aliases_across_upgrade(self):
         payload = {
             "event": "shadow_trade_closed",
             "symbol": "XRP/USDT",
@@ -215,6 +215,13 @@ class ShadowTradeIdentityTests(unittest.TestCase):
             {**payload, "trade_instance_id": "other-id", "pnl_usd": 9},
             {**payload, "trade_uid": "trade-b"},
             {**payload, "trade_uid": "", "trade_instance_id": "trade-a"},
+            {**payload, "trade_uid": "entry:other-id", "trade_instance_id": ""},
+            {**payload, "trade_uid": "", "entry_client_order_id": "other-id"},
+        ]
+        payloads += list(reversed(payloads))
+        payloads += [
+            {**payload, "trade_uid": "", "trade_instance_id": "another"},
+            {**payload, "trade_uid": "entry:another", "trade_instance_id": "another"},
         ]
         with tempfile.TemporaryDirectory() as tmpdir:
             path = Path(tmpdir) / "runtime_metrics.jsonl"
@@ -222,7 +229,7 @@ class ShadowTradeIdentityTests(unittest.TestCase):
                 "\n".join(
                     json.dumps(
                         {
-                            "ts": f"2026-09-{24 + index}T22:00:00+00:00",
+                            "ts": f"2026-09-24T22:{index:02d}:00+00:00",
                             "metric": "shadow_validation",
                             "payload": item,
                         }
@@ -232,9 +239,9 @@ class ShadowTradeIdentityTests(unittest.TestCase):
                 encoding="utf-8",
             )
             summary = build_summary(path)
-        self.assertEqual(summary["shadow_trades"]["closed"], 3)
-        self.assertEqual(summary["shadow_trades"]["total_pnl_usd"], 3.0)
-        self.assertEqual(summary["integrity"]["duplicate_trade_events"], 1)
+        self.assertEqual(summary["shadow_trades"]["closed"], 2)
+        self.assertEqual(summary["shadow_trades"]["total_pnl_usd"], 2.0)
+        self.assertEqual(summary["integrity"]["duplicate_trade_events"], 12)
 
 
 class ShadowValidationReportTests(unittest.TestCase):
@@ -345,8 +352,8 @@ class ShadowValidationReportTests(unittest.TestCase):
 
             summary = build_summary(path)
 
-        self.assertEqual(summary["shadow_trades"]["closed"], 5)
-        self.assertEqual(summary["integrity"]["duplicate_trade_events"], 3)
+        self.assertEqual(summary["shadow_trades"]["closed"], 6)
+        self.assertEqual(summary["integrity"]["duplicate_trade_events"], 2)
 
     def test_invalid_trade_results_do_not_satisfy_minimum_sample(self):
         with tempfile.TemporaryDirectory() as tmpdir:

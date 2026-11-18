@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a campaign-safe SHADOW report, deduping trade_uid exactly when present.
+"""Build a campaign-safe SHADOW report, deduping all trade identity aliases.
 
 Legacy events retain conservative identity/economic-and-minute deduplication.
 """
@@ -237,20 +237,22 @@ def _filter_metrics(filters: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _deduplicate_trades(trades: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
-    """Prefer explicit trade_uid; only legacy events use heuristic identities."""
+    """Match all identity aliases across upgrades; otherwise use legacy heuristics."""
     seen: set[tuple[str, str]] = set()
     unique: list[dict[str, Any]] = []
     duplicates = 0
     for trade in trades:
-        uid = trade.get("trade_uid")
-        if isinstance(uid, str) and uid:
-            # Keep explicit identities separate from legacy heuristic keys.
-            key = ("trade_uid", uid)
+        identities = {
+            str(trade.get(field) or "").strip()
+            for field in ("trade_uid", "trade_instance_id", "entry_client_order_id")
+        } - {"", str(trade.get("symbol") or "").strip()}
+        if identities:
+            keys = {("identity", uid.removeprefix("entry:")) for uid in identities}
         else:
             # Legacy emitters used the bare symbol as trade_instance_id.
             symbol = str(trade.get("symbol") or "").strip()
             uid = ""
-            for field in ("trade_instance_id", "entry_client_order_id", "trade_key"):
+            for field in ("trade_key",):
                 candidate = str(trade.get(field) or "").strip()
                 if candidate:
                     uid = "" if candidate == symbol else candidate
@@ -271,11 +273,12 @@ def _deduplicate_trades(trades: list[dict[str, Any]]) -> tuple[list[dict[str, An
                         ts and int(ts.timestamp() // 60),
                     )
                 )
-            key = ("legacy", uid)
-        if key in seen:
+            keys = {("legacy", uid)}
+        duplicate = bool(keys & seen)
+        seen.update(keys)
+        if duplicate:
             duplicates += 1
             continue
-        seen.add(key)
         unique.append(trade)
     return unique, duplicates
 

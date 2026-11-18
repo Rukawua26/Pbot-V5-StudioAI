@@ -185,6 +185,12 @@ class FilterDecisionTelemetryTest(unittest.TestCase):
                 self.assertIn("telemetry unavailable", bot.log.call_args.args[0])
 
     def test_failing_logger_during_telemetry_error_does_not_escape(self):
+        logger = logging.getLogger("core.signals.filters")
+        broken = MagicMock(spec=logging.Filter)
+        broken.filter.side_effect = RuntimeError("filter down")
+        logger.addFilter(broken)
+        self.addCleanup(logger.removeFilter, broken)
+
         def log(message, *args, **kwargs):
             if "telemetry" in str(message):
                 raise RuntimeError("logger down")

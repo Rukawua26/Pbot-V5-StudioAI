@@ -468,10 +468,12 @@ def _apply_entry_filters_and_adjust_prob(
         try:
             bot.log(f"⚠️ {symbol}: filter decision telemetry error (ignorado): {error}")
         except Exception as log_error:
-            # logging never raises from a handler (Handler.handleError), unlike print.
-            logging.getLogger(__name__).warning(
-                f"⚠️ {symbol}: filter decision telemetry error: {error}; log: {log_error}"
-            )
+            try:
+                logging.getLogger(__name__).warning(
+                    f"⚠️ {symbol}: filter decision telemetry error: {error}; log: {log_error}"
+                )
+            except Exception:
+                return result  # Even custom logging filters/handlers may raise.
     return result
 
 
