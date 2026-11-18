@@ -59,3 +59,10 @@ for close events and recorded filter decisions. Observational only: no trading d
   BrokenPipeError (verifier recommendation). Native review: assess unavailable (untracked
   declaration error, also with explicit selection); old lineage review-66dca1f0d4d959f0 escalated.
   Commits pending explicit user authorization (repo AGENTS policy).
+- L8: User: "vamos hacer los dos puntos como lo recominedas" + proposal to run the bot with $100.
+  Commits 8713056 (S1+S2) and da4600e (S4) on research/edge-20usd; slice boundary: both commits
+  are this feature's only slices (branch already carries ~15k lines vs origin/main from earlier
+  work). Cost measurement on the 6 consolidation_baseline_v3 closes: fees = 0.40 R on every trade
+  (0.2% round-trip on notional vs HARD SL -5% of margin at 10x = 0.5% price distance). Capital size
+  does not change this ratio. SNDK closed at -2.89 R and XAU at -1.47 R (stop overshoot; both
+  closed at the same second after a restart) - not yet investigated.
