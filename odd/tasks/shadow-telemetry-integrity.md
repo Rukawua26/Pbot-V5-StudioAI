@@ -1,0 +1,61 @@
+# Shadow telemetry integrity
+Make SHADOW campaign telemetry trustworthy before any strategy decision: unique trade identity
+for close events and recorded filter decisions. Observational only: no trading decision changes.
+
+## Specs
+- S1: Every `shadow_trade_closed` event carries a stable identity unique per trade (not the bare
+  symbol). `tools/shadow_validation_report.py` deduplicates by that identity exactly: repeated
+  emissions of one trade collapse, distinct trades of the same symbol never collapse. Legacy events
+  without it keep the current conservative fallback. Evidence: two distinct XRP/USDT closes
+  (+1.66 and -2.30 USD) in `consolidation_baseline_v3` were collapsed because
+  `trade_instance_id` fell back to `trade_key` == symbol.
+- S2: `filter_decision` SHADOW validation events are actually written. Evidence: 342 `scan_cycle`
+  and 6 `shadow_trade_closed` events but zero `filter_decision` events in
+  `logs/runtime_metrics.jsonl`, although `core/signals/filters.py:1085` calls
+  `emit_filter_decision`. Find the root cause and fix it without changing any filter outcome.
+- S4: Offline test of the pre-registered hypotheses in `docs/research/prereg-ema-hypotheses.md`
+  (H1, H2, baseline, splits, costs, acceptance criteria exactly as registered), as a read-only
+  tool that never touches `core/` or runtime state. Holdout runs only by explicit parent decision.
+- S3: Independent verification of S1-S2 (tests, lint, report on real data, no trading behavior
+  change).
+
+## Tasks
+- T1: S1, route worker, commit: none (repo policy: no commit without explicit request) - DONE:
+  `trade_uid` emitted (entry_client_order_id or symbol+side+open_time+entry); report dedupes by it,
+  legacy fallback kept. 15 tests OK, report 6 closes.
+- T2: S2, route worker, commit: none - DONE: root cause = all 8 TTF return paths bypassed the
+  emission at filters.py:1085; now one observational wrapper emits once per evaluation
+  (filters.py:462), results unchanged. 6 new + 76 existing tests OK.
+- T4: S4, route worker, commit: none - DONE: tools/hypothesis_backtest.py + 15 tests; H1 and H2
+  rejected in Validate (net -0.49R / -0.39R, pre-cost -0.24R / -0.19R, equal to coin-flip
+  baseline); holdout unused.
+- T3: S3, route gentle-ai-verify, commit: none - DONE: re-verification PASS S1, S2, S4
+  (hash-identified candidate, 114 tests, probes, report 6 closes).
+
+## Log
+- L1: "quiero que resuelvas todo lo que se necesita tienes mi autorizacion debes corregir o hacer
+  las correcciones a fondo ademas quiero saber si esta informacion es de utilidad para mejorar lo
+  que tenemos si es necesario modificaremos lo que tenemos me entiendes la idea" (followed by an
+  EMA 3/9/20/50/200, "Ley Quero", tercios/fractales, Bollinger, SAR, trailing strategy description).
+- L2: Baseline CI gates all green on 878d7c1 before changes.
+- L3: Interim report fix (uncommitted) in tools/shadow_validation_report.py: symbol-valued ids are
+  not identities; fallback key = campaign, symbol, side, rounded entry/exit/pnl, event minute.
+  Native review lineage review-66dca1f0d4d959f0 escalated (targeted validator rejected); residual
+  edge cases need a real per-trade id (T1).
+- L4: "vamos a ir realizando esto mientras esperamos los otros resultados si lo ves conveniente"
+  (approved plan: pre-register hypotheses, held-out split, random baseline, backtest offline,
+  only a holdout survivor goes to SHADOW). Hypotheses registered before any result.
+- L5: Verify finding on S2: logger failure inside the telemetry except could escape; fixed with
+  nested guard + RED/GREEN test. Inline gates after T1/T2: compileall, ruff, mypy, smoke, silent
+  pass, contracts, chaos 8/8, recovery drill OK; full suite 1533 OK (4 skipped); report 6 closes,
+  -13.90 USD. A first suite run showed 1 error from the T4 test module being written concurrently
+  (1519 tests); clean rerun green. Independent verify unavailable: it requires an immutable
+  committed candidate and repo policy forbids commits without an explicit request.
+- L6: Second verify (hash-identified candidate) found: S2 emergency print could raise
+  (BrokenPipeError) -> replaced with logging (handlers never raise); S4 baseline exit gated the
+  next hypothesis event -> only the hypothesis book gates. Both RED/GREEN tested; backtest rerun
+  (results updated in docs/research/prereg-ema-hypotheses.md); full suite 1534 OK (4 skipped).
+- L7: Re-verify PASS S1/S2/S4. Added durable regression with a StreamHandler whose stream raises
+  BrokenPipeError (verifier recommendation). Native review: assess unavailable (untracked
+  declaration error, also with explicit selection); old lineage review-66dca1f0d4d959f0 escalated.
+  Commits pending explicit user authorization (repo AGENTS policy).
