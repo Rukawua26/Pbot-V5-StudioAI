@@ -19,6 +19,13 @@ for close events and recorded filter decisions. Observational only: no trading d
 - S3: Independent verification of S1-S2 (tests, lint, report on real data, no trading behavior
   change).
 
+- S5: Escalated native review: inspect the escalation and take the continuation the provider
+  offers; never disable RDD or release authority without an explicit offered route.
+- S6: Pre-registered offline experiment on stop distance versus execution cost for the bot's
+  own Triple Timeframe signals (docs/research/prereg-stop-cost.md), registered before results.
+- S7: Root cause of SHADOW closes far beyond the HARD SL right after a restart (SNDK -2.89 R,
+  XAU -1.47 R, both closed 2026-09-25T17:18:53Z in run 468c23fec2ff); fix if it is a defect.
+
 ## Tasks
 - T1: S1, route worker, commit: none (repo policy: no commit without explicit request) - DONE:
   `trade_uid` emitted (entry_client_order_id or symbol+side+open_time+entry); report dedupes by it,
@@ -29,6 +36,9 @@ for close events and recorded filter decisions. Observational only: no trading d
 - T4: S4, route worker, commit: none - DONE: tools/hypothesis_backtest.py + 15 tests; H1 and H2
   rejected in Validate (net -0.49R / -0.39R, pre-cost -0.24R / -0.19R, equal to coin-flip
   baseline); holdout unused.
+- T5: S5, route parent, commit: none
+- T6: S6, route worker, commit: pending
+- T7: S7, route investigation then worker, commit: pending
 - T3: S3, route gentle-ai-verify, commit: none - DONE: re-verification PASS S1, S2, S4
   (hash-identified candidate, 114 tests, probes, report 6 closes).
 
@@ -73,3 +83,4 @@ for close events and recorded filter decisions. Observational only: no trading d
   Corrected backtest: gross before fees+slippage ~0 R (H1 +0.005, H2 +0.007 in Validate); the
   whole net loss (-0.49 R / -0.39 R) is execution cost. Non-blocking follow-up: trade_uid fallback
   without order id and open_time is not unique (core/shadow_validation.py:202).
+- L10: "si eso tres puntos hay que darle la atencion adecuada la que necesiten te autorizo"

@@ -198,40 +198,30 @@ class ShadowTradeIdentityTests(unittest.TestCase):
                 self.assertEqual(summary["shadow_trades"]["total_pnl_usd"], 2.0)
                 self.assertEqual(summary["integrity"]["duplicate_trade_events"], 1)
 
-    def test_report_matches_all_identity_aliases_across_upgrade(self):
+    def _assert_closes(self, payloads, closed, pnl, reverse=True):
+        if reverse:
+            self._assert_closes(list(reversed(payloads)), closed, pnl, reverse=False)
         payload = {
             "event": "shadow_trade_closed",
             "symbol": "XRP/USDT",
             "side": "BUY",
-            "trade_uid": "trade-a",
-            "trade_instance_id": "legacy-id",
+            "trade_uid": "",
             "entry": 2,
             "exit": 3,
             "pnl_usd": 1,
             "pnl_percent": 1,
         }
-        payloads = [
-            payload,
-            {**payload, "trade_instance_id": "other-id", "pnl_usd": 9},
-            {**payload, "trade_uid": "trade-b"},
-            {**payload, "trade_uid": "", "trade_instance_id": "trade-a"},
-            {**payload, "trade_uid": "entry:other-id", "trade_instance_id": ""},
-            {**payload, "trade_uid": "", "entry_client_order_id": "other-id"},
-        ]
-        payloads += list(reversed(payloads))
-        payloads += [
-            {**payload, "trade_uid": "", "trade_instance_id": "another"},
-            {**payload, "trade_uid": "entry:another", "trade_instance_id": "another"},
-        ]
         with tempfile.TemporaryDirectory() as tmpdir:
             path = Path(tmpdir) / "runtime_metrics.jsonl"
             path.write_text(
                 "\n".join(
                     json.dumps(
                         {
-                            "ts": f"2026-09-24T22:{index:02d}:00+00:00",
+                            "ts": item.get(
+                                "_event_ts", f"2026-09-24T22:{index:02d}:00+00:00"
+                            ),
                             "metric": "shadow_validation",
-                            "payload": item,
+                            "payload": {**payload, **item},
                         }
                     )
                     for index, item in enumerate(payloads)
@@ -239,9 +229,61 @@ class ShadowTradeIdentityTests(unittest.TestCase):
                 encoding="utf-8",
             )
             summary = build_summary(path)
-        self.assertEqual(summary["shadow_trades"]["closed"], 2)
-        self.assertEqual(summary["shadow_trades"]["total_pnl_usd"], 2.0)
-        self.assertEqual(summary["integrity"]["duplicate_trade_events"], 12)
+        self.assertEqual(summary["shadow_trades"]["closed"], closed)
+        self.assertEqual(summary["shadow_trades"]["total_pnl_usd"], pnl)
+        self.assertEqual(
+            summary["integrity"]["duplicate_trade_events"], len(payloads) - closed
+        )
+
+    def test_report_distinct_uids_never_merge_through_shared_alias(self):
+        for field in ("trade_instance_id", "entry_client_order_id", "trade_key"):
+            rows = [{"trade_uid": uid, field: "k1"} for uid in ("a", "b", "a")]
+            self._assert_closes(rows, 2, 2.0)
+            if field != "trade_key":
+                self._assert_closes([*rows, {field: "k1"}], 2, 2.0)
+
+    def test_report_preserves_raw_legacy_prefixes(self):
+        for field in ("trade_instance_id", "entry_client_order_id", "trade_key"):
+            self._assert_closes([{field: "entry:k1"}, {field: "k1"}], 2, 2.0)
+            self._assert_closes(
+                [{"trade_uid": "new", field: "entry:k1"}, {field: "k1"}], 2, 2.0
+            )
+
+    def test_report_legacy_aliases_share_one_namespace(self):
+        for field in ("trade_instance_id", "entry_client_order_id"):
+            self._assert_closes([{"trade_key": "k1"}, {field: "k1"}], 1, 1.0)
+
+    def test_report_legacy_fallback_preserves_full_timestamp_and_run(self):
+        first = {"_event_ts": "2026-09-24T22:00:00+00:00", "run_id": "a"}
+        self._assert_closes(
+            [
+                first,
+                {**first, "_event_ts": "2026-09-24T22:00:01+00:00"},
+                {**first, "run_id": "b"},
+                first,
+            ],
+            3,
+            3.0,
+        )
+
+    def test_report_deduplicates_upgrade_replays(self):
+        for field in ("trade_instance_id", "entry_client_order_id"):
+            self._assert_closes(
+                [
+                    {"trade_key": "entry:k1"},
+                    {"trade_uid": "new", field: "entry:k1"},
+                ],
+                1,
+                1.0,
+            )
+        self._assert_closes(
+            [
+                {"trade_instance_id": "XRP/USDT"},
+                {"trade_uid": "new", "entry": "2.0", "exit": 3.0, "pnl_usd": "1.0"},
+            ],
+            1,
+            1.0,
+        )
 
 
 class ShadowValidationReportTests(unittest.TestCase):
@@ -352,8 +394,9 @@ class ShadowValidationReportTests(unittest.TestCase):
 
             summary = build_summary(path)
 
-        self.assertEqual(summary["shadow_trades"]["closed"], 6)
-        self.assertEqual(summary["integrity"]["duplicate_trade_events"], 2)
+        self.assertEqual(summary["shadow_trades"]["closed"], 8)
+        self.assertEqual(summary["shadow_trades"]["total_pnl_usd"], -5.24)
+        self.assertEqual(summary["integrity"]["duplicate_trade_events"], 0)
 
     def test_invalid_trade_results_do_not_satisfy_minimum_sample(self):
         with tempfile.TemporaryDirectory() as tmpdir:

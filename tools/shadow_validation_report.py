@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
-"""Build a campaign-safe SHADOW report, deduping all trade identity aliases.
-
-Legacy events retain conservative identity/economic-and-minute deduplication.
-"""
+"""Report SHADOW trades by UID, raw legacy IDs, or the original timestamp fallback."""
 
 from __future__ import annotations
 
@@ -236,46 +233,45 @@ def _filter_metrics(filters: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _deduplicate_trades(trades: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
-    """Match all identity aliases across upgrades; otherwise use legacy heuristics."""
-    seen: set[tuple[str, str]] = set()
+def _deduplicate_trades(
+    trades: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], int]:
+    """Prefer UIDs before legacy records so aliases can never bridge distinct UIDs."""
+    seen_uids, legacy_ids, uid_aliases = set(), set(), set()
+    uid_econ, legacy_fallback_keys = set(), set()
     unique: list[dict[str, Any]] = []
     duplicates = 0
-    for trade in trades:
-        identities = {
+    for trade in sorted(
+        trades, key=lambda t: not str(t.get("trade_uid") or "").strip()
+    ):
+        uid = str(trade.get("trade_uid") or "").strip()
+        symbol = str(trade.get("symbol") or "").strip()
+        fields = ("trade_instance_id", "entry_client_order_id")
+        ids = {
             str(trade.get(field) or "").strip()
-            for field in ("trade_uid", "trade_instance_id", "entry_client_order_id")
-        } - {"", str(trade.get("symbol") or "").strip()}
-        if identities:
-            keys = {("identity", uid.removeprefix("entry:")) for uid in identities}
+            for field in (fields if uid else (*fields, "trade_key"))
+        } - {"", symbol}
+        nums = tuple(_finite(trade.get(f)) for f in ("entry", "exit", "pnl_usd"))
+        econ = (trade.get("campaign"), symbol, trade.get("side"), *nums)
+        if uid:
+            duplicate = uid in seen_uids
+            seen_uids.add(uid)
+            uid_aliases.update(ids)
+            if None not in nums:
+                uid_econ.add(econ)
         else:
-            # Legacy emitters used the bare symbol as trade_instance_id.
-            symbol = str(trade.get("symbol") or "").strip()
-            uid = ""
-            for field in ("trade_key",):
-                candidate = str(trade.get(field) or "").strip()
-                if candidate:
-                    uid = "" if candidate == symbol else candidate
-                    break
-            if not uid:
-                # Preserve the conservative economic-and-minute fallback.
-                ts = _parse_ts(trade.get("_event_ts"))
-                nums = [
-                    _finite(trade.get(f))
-                    for f in ("entry", "exit", "pnl_usd", "pnl_percent")
-                ]
-                uid = repr(
-                    (
-                        trade.get("campaign"),
-                        symbol,
-                        trade.get("side"),
-                        [None if n is None else round(n, 10) for n in nums],
-                        ts and int(ts.timestamp() // 60),
-                    )
-                )
-            keys = {("legacy", uid)}
-        duplicate = bool(keys & seen)
-        seen.update(keys)
+            fallback = tuple(
+                trade.get(f)
+                for f in ("campaign", "run_id", "symbol", "side", "_event_ts")
+            )
+            duplicate = (
+                bool(ids & legacy_ids or ids & uid_aliases)
+                if ids
+                else (fallback in legacy_fallback_keys or econ in uid_econ)
+            )
+            legacy_ids.update(ids)
+            if not ids:
+                legacy_fallback_keys.add(fallback)
         if duplicate:
             duplicates += 1
             continue
