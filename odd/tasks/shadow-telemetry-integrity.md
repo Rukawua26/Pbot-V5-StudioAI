@@ -97,3 +97,13 @@ for close events and recorded filter decisions. Observational only: no trading d
   7b42d8b (no trade_uid without order id or open_time, verifier finding). Independent
   re-verification with own probes on 878d7c1..7b42d8b: PASS S1, S2, S4, S6 (tool), S7; 140 tests,
   lint, contracts, smoke OK; real report 6 closes, -13.9043. Full-data S6 run in progress.
+- L14: Read-only investigation (REAL stop vs REAL_HARD_SL_PERCENT). The guardian computes the hard
+  SL on MARGIN only for SHADOW/simulated PAPER (core/bot_guardian.py:630-642) and on NOTIONAL in
+  REAL (core/trade_helpers.py:421-433). Defaults: REAL -3% of notional ~ 2.8% adverse price;
+  SHADOW -5% of margin at 10x = 0.5% price. So SHADOW does not mirror REAL exits: its stop is
+  ~5.6x tighter, which explains the 0.40 R fee drag measured on SHADOW closes. REAL exchange stop
+  sl_val <= 3% price (core/trade_entry.py:992-1002); sizing uses sl_val, so planned gross risk
+  per position <= min(1.2% balance, MAX_RISK_USD $2) (core/risk_engine.py:317-332). Gaps: wallet
+  sync/reconciliation never validate the trigger level; manual positions adopted with +-5%
+  (core/bot_wallet_sync.py:818-821); overrides can bypass the risk percent
+  (core/trade_entry.py:629-632); no guaranteed realized maximum on gaps.
