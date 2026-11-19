@@ -33,6 +33,11 @@ for close events and recorded filter decisions. Observational only: no trading d
   Default-off behaviour stays identical; REAL behaviour never changes; the flag is part of the
   campaign config identity.
 
+- S9: Update docs/roadmap/mejoras-pendientes.md so it reflects the verified current state (this
+  feature's findings and decisions) and has no contradictory statuses.
+- S10: Fix the flaky test test_audit_symbol_maturity_and_fetch_update_data (transient
+  "Directory not empty" while cleaning its temporary directory).
+
 ## Tasks
 - T1: S1, route worker, commit: none (repo policy: no commit without explicit request) - DONE:
   `trade_uid` emitted (entry_client_order_id or symbol+side+open_time+entry); report dedupes by it,
@@ -47,6 +52,8 @@ for close events and recorded filter decisions. Observational only: no trading d
 - T6: S6, route worker, commit: pending
 - T7: S7, route investigation then worker, commit: pending
 - T8: S8, route worker + gentle-ai-verify (runtime critical: guardian), commit: pending
+- T9: S9, route worker (docs only), commit: pending
+- T10: S10, route worker, commit: pending
 - T3: S3, route gentle-ai-verify, commit: none - DONE: re-verification PASS S1, S2, S4
   (hash-identified candidate, 114 tests, probes, report 6 closes).
 
@@ -122,3 +129,5 @@ for close events and recorded filter decisions. Observational only: no trading d
   scenarios identical, SHADOW flag on equals REAL, REAL unchanged, hard SL priority intact,
   fingerprint changes, 83 tests, chaos 8/8, recovery 3/3). The next campaign with the flag on must
   use a new campaign name; it is not comparable with earlier SHADOW windows.
+- L18: User chose, while T6 runs: "Actualizar el roadmap con lo aprendido" and "Arreglar el test
+  inestable".
