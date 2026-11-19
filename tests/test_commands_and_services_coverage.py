@@ -1,10 +1,11 @@
 import json
 import os
+import shutil
 import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from threading import RLock
+from threading import Event, RLock, current_thread
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -188,7 +189,9 @@ class DataServiceCoverageTest(unittest.TestCase):
         service.cache_dir = str(Path(tmp.name) / "candles")
         service.maturity_file = str(Path(tmp.name) / "maturity.json")
         os.makedirs(service.cache_dir, exist_ok=True)
-        self.addCleanup(lambda: service.shutdown(wait=False))
+        # Cleanups are LIFO: join both persistence executors before tmp.cleanup,
+        # even if a test already requested a non-blocking shutdown.
+        self.addCleanup(lambda: service.shutdown(wait=True))
         return service
 
     def test_cache_snapshot_save_maturity_and_sanitize(self):
@@ -258,6 +261,69 @@ class DataServiceCoverageTest(unittest.TestCase):
         self.assertIn("BTC/USDT_1h", service.data_cache)
         tracker.track.assert_called()
         service.shutdown(wait=False)
+
+    def test_cleanup_waits_for_maturity_writer(self):
+        # Run the affected test with its writer held until shutdown joins it or
+        # rmtree reaches the final rmdir (after it has enumerated all children).
+        fixture = DataServiceCoverageTest(
+            "test_audit_symbol_maturity_and_fetch_update_data"
+        )
+        service = fixture._service()
+        root = Path(service.maturity_file).parent
+        allow_write = Event()
+        write_finished = Event()
+        writer_threads = []
+        write_snapshot = service._write_maturity_snapshot
+        shutdown = service.shutdown
+        rmdir = os.rmdir
+
+        def delayed_write(snapshot):
+            writer_threads.append(current_thread().name)
+            if not allow_write.wait(timeout=5):
+                raise TimeoutError("Maturity writer was not released")
+            write_snapshot(snapshot)
+            write_finished.set()
+
+        def controlled_shutdown(wait=True):
+            if wait:
+                allow_write.set()
+            shutdown(wait=wait)
+
+        def rmdir_after_late_write(path, *args, **kwargs):
+            if os.fspath(path) == str(root) and not write_finished.is_set():
+                allow_write.set()
+                self.assertTrue(write_finished.wait(timeout=5))
+                self.assertEqual(
+                    json.loads(Path(service.maturity_file).read_text()),
+                    {"BTC/USDT": True},
+                )
+            return rmdir(path, *args, **kwargs)
+
+        result = unittest.TestResult()
+        try:
+            with (
+                patch.object(fixture, "_service", return_value=service),
+                patch.object(
+                    service, "_write_maturity_snapshot", side_effect=delayed_write
+                ),
+                patch.object(service, "shutdown", side_effect=controlled_shutdown),
+                patch("os.rmdir", side_effect=rmdir_after_late_write),
+            ):
+                fixture.run(result)
+            self.assertEqual(result.testsRun, 1)
+            self.assertEqual(result.failures, [])
+            self.assertEqual(result.errors, [])
+            self.assertTrue(write_finished.is_set())
+            self.assertEqual(len(writer_threads), 1)
+            self.assertTrue(writer_threads[0].startswith("maturity-save"))
+            self.assertFalse(root.exists())
+        finally:
+            # Also release/join the writer and remove scratch on a RED failure.
+            allow_write.set()
+            shutdown(wait=True)
+            fixture.doCleanups()
+            if root.exists():
+                shutil.rmtree(root)
 
     def test_download_multiscale_uses_download_historical(self):
         service = self._service()
