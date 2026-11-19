@@ -20,7 +20,7 @@ Documento vivo para registrar mejoras, integraciones y decisiones tecnicas pendi
 - Recovery drill integrado: `tools/recovery_drill.py`.
 - Telemetria runtime local JSONL integrada.
 - Health check de auth `REAL` integrado con comportamiento `HALT` ante auth/permisos invalidos.
-- README actualizado con `949 tests OK`, `2 skipped` y `75% coverage`.
+- Suite: `1571 tests OK`, verificada el `2026-11-18` (T8, L16-L17 de `odd/tasks/shadow-telemetry-integrity.md`).
 - Commit confirmado y subido a GitHub: `ba5a42a harden: add runtime safety gates and raise coverage`.
 - **FVG Tracker (GapTrackerModule)** implementado como modulo satelite read-only en `core/analytics/fvg_tracker.py`.
 - **SHADOW Validation Campaign** implementada como telemetria observacional (`SHADOW_VALIDATION_ENABLED`) y reporte `tools/shadow_validation_report.py`.
@@ -107,17 +107,9 @@ Pendiente:
 
 Criterio de exito: bot arranca sin warning cuando dashboard esta habilitado, o dashboard queda apagado explicitamente cuando no se use.
 
-### 5.1 Dashboard Votos / Consenso — PENDIENTE
+### 5.1 Dashboard Votos / Consenso — CERRADO / SUPERADO POR SECCION 9
 
-Objetivo: ver desde `http://127.0.0.1:8000` los votos MT/SR/G, consenso, score direccional, override y razon exacta de veto por simbolo.
-
-Pendiente:
-1. Ampliar `core/state_snapshot.py` o agregar endpoint read-only `/api/v1/signals/live`.
-2. Exponer por simbolo: `votos`, `agent_direction_score`, `agent_signal_override`, `audit_verdict`, `filter_reason`, `prob_final`.
-3. Agregar pestana UI "Votos / Consenso" en `dashboard/static/index.html`.
-4. Mantener solo lectura en esta fase; no permitir force entry, override o cambios de pesos hasta terminar la campana SHADOW.
-
-Criterio de exito: el usuario puede auditar por localhost por que una senal 70-80% fue vetada sin consultar logs ni consola.
+La implementacion y evidencia de cierre estan en la seccion 9. No queda una implementacion pendiente duplicada.
 
 ### 6. Direccion por Consenso de Agentes + Trailing Adaptativo — IMPLEMENTADO
 
@@ -161,11 +153,11 @@ Implementado:
     - BUY: penalizar entrada hacia arriba.
     - SELL: penalizar entrada hacia abajo.
 3. Uso de `spread`, `MAX_SLIPPAGE` y `atr_pct` para evitar aceptar trades al filo del umbral.
-4. Configuracion:
+4. Defaults actuales en `core/config/manager.py` (elevados el 2026-09-04, ver memoria tecnica; sustituyen 1.5/1.7):
     - `RISK_REWARD_FILTER_ENABLED=true`
-    - `MIN_RISK_REWARD_RATIO=1.5`
+    - `MIN_RISK_REWARD_RATIO=1.8`
     - `RISK_REWARD_VOLATILITY_BOOST_ENABLED=true`
-    - `RISK_REWARD_HIGH_VOL_MIN_RATIO=1.7`
+    - `RISK_REWARD_HIGH_VOL_MIN_RATIO=2.0`
 5. Evento estructurado `RISK_REWARD_VETO` con `symbol`, `side`, `entry_price`, `estimated_entry`, `sl_val`, `tp_val`, `risk`, `reward`, `actual_rrr`, `required_rrr`, `spread` y `atr_pct`.
 6. Veto visible en dashboard/radar como `RRR ESTRUCTURAL INSUFICIENTE`.
 7. Tests agregados:
@@ -294,9 +286,9 @@ Orden de ejecucion obligatorio:
 
 ### 8. Medicion y validacion SHADOW de optimizaciones cuantitativas
 
-Estado: pendiente de implementar y ejecutar.
+Estado: telemetria y reporte por campana implementados; medicion suficiente y decisiones por bloque PENDIENTES. Integridad y limites de la evidencia actual: seccion 12.
 
-Objetivo: crear una capa minima de metricas y validacion que permita confirmar, con evidencia, si los Sprints 1-4 realmente mejoraron el bot antes de seguir ajustando thresholds o activar nuevas automatizaciones.
+Objetivo: usar la capa de metricas y validacion para confirmar, con evidencia, si los Sprints 1-4 realmente mejoraron el bot antes de seguir ajustando thresholds o activar nuevas automatizaciones.
 
 Que debe permitir verificar:
 
@@ -486,7 +478,7 @@ Mejoras futuras opcionales, fuera del alcance cerrado:
 
 ### 10. Plan de Reparacion de Edge — EN PROGRESO
 
-Diagnostico: el bot es selectivo en volumen pero no efectivo. Winrate SHADOW 26.5%, avg pnl -2.06%. La selectividad no esta filtrando edge real; esta filtrando por restricciones (bootstrap + filtros duros). Causas raiz probables: (1) ausencia de modelo ML cargo, (2) sobre-filtrado, (3) score mal calibrado, (4) sin edge en RANGE.
+Diagnostico historico SHADOW (no valida promocion a REAL): el bot es selectivo en volumen pero no efectivo. Winrate SHADOW 26.5%, avg pnl -2.06%. La selectividad no esta filtrando edge real; esta filtrando por restricciones (bootstrap + filtros duros). Causas raiz probables: (1) ausencia de modelo ML cargo, (2) sobre-filtrado, (3) score mal calibrado, (4) sin edge en RANGE.
 
 Plan completo en `docs/runbooks/plan-reparacion-edge.md`.
 
@@ -568,3 +560,22 @@ Entregables futuros:
 2. Cola de limpiezas pequenas y ordenadas.
 3. Commits independientes con evidencia de validacion.
 4. Informe final de codigo eliminado, complejidad reducida y riesgos residuales.
+
+### 12. Integridad SHADOW y costo de ejecucion — VERIFICADO / EXPERIMENTO PENDIENTE
+
+Fuente: `odd/tasks/shadow-telemetry-integrity.md` (L1-L18).
+
+Resultados verificados:
+
+1. Identidad `trade_uid` y `filter_decision` en las 8 rutas TTF sin cambiar decisiones (`8713056`). Deduplicacion solo por UID; eventos legacy sin UID se cuentan sin deduplicar y con aviso (`2e13155`); no se fabrica UID sin order id ni open_time (`7b42d8b`).
+2. Cierres tras downtime separados como `RECOVERY_GAP` (`8d780e4`): los stops locales SHADOW no pudieron ejecutarse durante la parada. No confundir esos cierres con salidas normales.
+3. En los 6 cierres de `consolidation_baseline_v3`, fees = `0.40 R` por trade: 0.2% round-trip sobre notional frente a HARD SL -5% sobre margen a 10x = 0.5% de precio. REAL calcula sobre notional (umbral -3%, ~2.8% de precio adverso), no sobre margen (L8/L14).
+4. `SHADOW_MIRROR_REAL_EXITS=false` por defecto; opt-in verificado (`9c1828a`). Para alinear las salidas con REAL, activar `SHADOW_MIRROR_REAL_EXITS=true` con un nombre NUEVO en `SHADOW_VALIDATION_CAMPAIGN`. REAL no cambia. Campanas SHADOW antiguas no son evidencia valida para promocion a REAL ni son comparables con la nueva politica.
+5. H1/H2 EMA RECHAZADAS en Validate (`da4600e`, correccion `4e785dd`): gross ~0 R (+0.005/+0.007 R); la perdida neta (-0.49/-0.39 R) procede del costo de ejecucion (fees + slippage). Holdout sin usar; reglas y resultados en `docs/research/prereg-ema-hypotheses.md`.
+
+Pendiente:
+
+1. T6 stop/costo TTF: herramienta lista (`f3e67c4`), resultados PENDIENTES. El intento agoto 1800 s sin informe completo ni resultados numericos; no hay veredicto sobre edge ni promocion. Completar Explore/Validate de los 8 simbolos segun `docs/research/prereg-stop-cost.md`; Holdout requiere decision explicita.
+2. Gaps de stop REAL (L14): wallet sync/reconciliacion no validan el nivel trigger; posiciones manuales se adoptan con +-5%; overrides pueden saltarse el porcentaje de riesgo. Corregir con autorizacion y validacion de runtime critico; no hay maximo realizado garantizado ante gaps.
+3. H3 (salida a 3 velas): solo futura NUEVA pre-registracion, no resultado ni cambio autorizado de estrategia.
+4. Idea de capital $100 (L8): no cambia R por trade ni la proporcion costo/riesgo; solo via `.env` por el usuario.
