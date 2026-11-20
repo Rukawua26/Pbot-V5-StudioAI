@@ -131,3 +131,7 @@ for close events and recorded filter decisions. Observational only: no trading d
   use a new campaign name; it is not comparable with earlier SHADOW windows.
 - L18: User chose, while T6 runs: "Actualizar el roadmap con lo aprendido" and "Arreglar el test
   inestable".
+- L19: T9 roadmap 16ea8ad; T10 flaky test fixed 8d97b35 (fixture joined executors before tempdir
+  removal; deterministic RED/GREEN, 30/30). T6 full-data run lost twice with the session
+  (reached explore 5/8 symbols, ~45 min/symbol, single core); relaunched detached with setsid nohup,
+  output in reports/stop_cost/ (gitignored), completion marker reports/stop_cost/done.
