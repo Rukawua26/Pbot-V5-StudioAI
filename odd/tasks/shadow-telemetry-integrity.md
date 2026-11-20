@@ -146,3 +146,12 @@ for close events and recorded filter decisions. Observational only: no trading d
   output in reports/stop_cost/ (gitignored), completion marker reports/stop_cost/done.
 - L20: User chose: "Acelerar los backtests (paralelizar por simbolo)", "Investigar los huecos del
   stop en REAL", "Preparar push y PR de la rama".
+- L21: T12 read-only findings (REAL stop gaps), ranked: (a) CRITICAL - the shared protective-stop
+  validator (core/execution_safety.py:19-79,102-130) never checks the trigger level; wallet sync
+  (core/bot_wallet_sync.py:49-79,249-258), bootstrap reconciliation (core/reconciliation.py:509-530),
+  entry (core/trade_entry.py:1214) and guardian amendments (core/bot_guardian.py:79) accept a stop
+  at any level; tests use fixtures without trigger. No monetary ceiling. (b) HIGH - wallet sync
+  adopts external positions with a literal +-5% stop and no size bound
+  (core/bot_wallet_sync.py:818-821,831-875), reachable every 15 s in REAL; $1000 notional -> $50.
+  (c) LOW - sizing override (core/trade_entry.py:629-632) still bounded by the final $2 veto but
+  can exceed the 1.2% budget. Fixes not implemented: REAL runtime critical, needs user decision.
