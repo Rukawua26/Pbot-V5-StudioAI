@@ -38,6 +38,12 @@ for close events and recorded filter decisions. Observational only: no trading d
 - S10: Fix the flaky test test_audit_symbol_maturity_and_fetch_update_data (transient
   "Directory not empty" while cleaning its temporary directory).
 
+- S11: Speed up the offline backtests by running symbols in parallel; results (trades, metrics,
+  bootstrap bounds, verdicts) must be identical to the sequential run.
+- S12: Read-only investigation and fix proposal for the REAL stop gaps recorded in L14.
+- S13: Prepare push and PR of research/edge-20usd; nothing is published without the user's
+  confirmation.
+
 ## Tasks
 - T1: S1, route worker, commit: none (repo policy: no commit without explicit request) - DONE:
   `trade_uid` emitted (entry_client_order_id or symbol+side+open_time+entry); report dedupes by it,
@@ -54,6 +60,9 @@ for close events and recorded filter decisions. Observational only: no trading d
 - T8: S8, route worker + gentle-ai-verify (runtime critical: guardian), commit: pending
 - T9: S9, route worker (docs only), commit: pending
 - T10: S10, route worker, commit: pending
+- T11: S11, route worker, commit: pending
+- T12: S12, route explore (read-only), commit: none
+- T13: S13, route parent, commit: none
 - T3: S3, route gentle-ai-verify, commit: none - DONE: re-verification PASS S1, S2, S4
   (hash-identified candidate, 114 tests, probes, report 6 closes).
 
@@ -135,3 +144,5 @@ for close events and recorded filter decisions. Observational only: no trading d
   removal; deterministic RED/GREEN, 30/30). T6 full-data run lost twice with the session
   (reached explore 5/8 symbols, ~45 min/symbol, single core); relaunched detached with setsid nohup,
   output in reports/stop_cost/ (gitignored), completion marker reports/stop_cost/done.
+- L20: User chose: "Acelerar los backtests (paralelizar por simbolo)", "Investigar los huecos del
+  stop en REAL", "Preparar push y PR de la rama".
