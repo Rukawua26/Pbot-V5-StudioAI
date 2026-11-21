@@ -1,7 +1,12 @@
 from datetime import UTC, datetime
 
 from config import Config
-from core.execution_safety import hard_sl_ack_looks_valid, sl_side_for_trade_side
+from core.execution_safety import (
+    hard_sl_ack_looks_valid,
+    hard_sl_trigger_adequate,
+    price_tick_for_symbol,
+    sl_side_for_trade_side,
+)
 from core.execution_telemetry import append_execution_event
 from core.reconciliation import generate_child_client_order_id, generate_order_ids
 from core.symbol_utils import normalize_position_symbol
@@ -46,10 +51,24 @@ def _is_protective_stop_for_trade(order: dict, trade: dict) -> bool:
     return hard_sl_protective_order(order, trade)
 
 
+def _price_tick(bot, symbol: str) -> float:
+    return price_tick_for_symbol(getattr(bot.execution, "exchange", None), symbol)
+
+
 def _hard_sl_order_covers_trade(
-    order: dict, trade: dict, info: dict | None = None
+    order: dict, trade: dict, info: dict | None = None, price_tick: float = 0.0
 ) -> bool:
     if not _is_protective_stop_for_trade(order, trade):
+        return False
+    # Structure alone is not coverage: a far-away stop is still a STOP_MARKET.
+    # The trigger must be readable and no laxer than the trade's intended SL.
+    trigger_ok, _ = hard_sl_trigger_adequate(
+        order,
+        expected_sl_side=sl_side_for_trade_side(str(trade.get("side") or "")),
+        expected_stop_price=trade.get("sl"),
+        price_tick=price_tick,
+    )
+    if not trigger_ok:
         return False
 
     order_id = str(order.get("id") or "")
@@ -86,8 +105,9 @@ def _find_existing_hard_sl_order(bot, symbol: str, trade: dict):
     try:
         open_orders = fetch_open_orders(symbol) or []
         orders_iter = open_orders if isinstance(open_orders, (list, tuple)) else []
+        tick = _price_tick(bot, symbol)
         for order in orders_iter:
-            if _hard_sl_order_covers_trade(order, trade):
+            if _hard_sl_order_covers_trade(order, trade, price_tick=tick):
                 return order
     except Exception as error:
         bot.log(f"⚠️ No se pudo inspeccionar open orders de {symbol} para SL: {error}")
@@ -121,8 +141,9 @@ def _find_verified_hard_sl_order(bot, symbol: str, trade: dict, info: dict):
         )
         return "HALT"
     orders_iter = open_orders if isinstance(open_orders, (list, tuple)) else []
+    tick = _price_tick(bot, symbol)
     for order in orders_iter:
-        if _hard_sl_order_covers_trade(order, trade, info):
+        if _hard_sl_order_covers_trade(order, trade, info, price_tick=tick):
             return order
     return None
 
@@ -359,6 +380,8 @@ def _ensure_hard_sl_attached(bot, symbol: str, trade: dict, info: dict):
         expected_symbol=symbol,
         expected_sl_side=sl_side_for_trade_side(sl_side_str),
         expected_amount=amount,
+        expected_stop_price=sl_price,
+        price_tick=_price_tick(bot, symbol),
     )
     if sl_order and sl_ack_ok:
         trade["sl_exchange_order_id"] = sl_order.get("id")

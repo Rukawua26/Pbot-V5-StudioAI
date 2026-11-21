@@ -8,10 +8,14 @@ from core.bot_wallet_sync import _manage_partial_fill_trade, sync_wallet
 
 
 def _valid_hard_sl_ack(
-    symbol: str, sl_side: str, amount: float, order_id: str = "sl-1"
+    symbol: str,
+    sl_side: str,
+    amount: float,
+    order_id: str = "sl-1",
+    stop_price: float | None = None,
 ) -> dict:
-    """ACK estructuralmente válido para hard_sl_ack_looks_valid."""
-    return {
+    """ACK estructuralmente válido; con stop_price prueba también el trigger."""
+    ack = {
         "id": order_id,
         "symbol": symbol,
         "type": "STOP_MARKET",
@@ -20,6 +24,9 @@ def _valid_hard_sl_ack(
         "status": "open",
         "info": {"reduceOnly": True},
     }
+    if stop_price is not None:
+        ack["stopPrice"] = stop_price
+    return ack
 
 
 class WalletSyncSlRecoveryTest(unittest.TestCase):
@@ -67,7 +74,9 @@ class WalletSyncSlRecoveryTest(unittest.TestCase):
             ],
             fetch_open_orders=lambda _symbol=None: [],
             place_hard_sl=MagicMock(
-                return_value=_valid_hard_sl_ack("BTC/USDT", "sell", 1.0, "sl-123")
+                return_value=_valid_hard_sl_ack(
+                    "BTC/USDT", "sell", 1.0, "sl-123", stop_price=99.0
+                )
             ),
         )
 
@@ -133,6 +142,7 @@ class WalletSyncSlRecoveryTest(unittest.TestCase):
                     "side": "SELL",
                     "reduceOnly": True,
                     "amount": 1.5,
+                    "stopPrice": 99.0,
                 },
                 {
                     "id": "sl-sell",
@@ -142,6 +152,7 @@ class WalletSyncSlRecoveryTest(unittest.TestCase):
                     "side": "BUY",
                     "reduceOnly": True,
                     "amount": 2.5,
+                    "stopPrice": 102.0,
                 },
             ],
             place_hard_sl=MagicMock(),
@@ -188,6 +199,7 @@ class WalletSyncSlRecoveryTest(unittest.TestCase):
                     "type": "STOP_MARKET",
                     "side": "sell",
                     "amount": 0.5,
+                    "stopPrice": 1980.0,
                     "info": {"reduceOnly": True, "type": "STOP_MARKET"},
                 }
             ],
@@ -233,7 +245,9 @@ class WalletSyncSlRecoveryTest(unittest.TestCase):
             ],
             fetch_open_orders=lambda _symbol=None: [],
             place_hard_sl=MagicMock(
-                return_value=_valid_hard_sl_ack("ETH/USDT", "sell", 0.5, "new-sl")
+                return_value=_valid_hard_sl_ack(
+                    "ETH/USDT", "sell", 0.5, "new-sl", stop_price=1980.0
+                )
             ),
         )
 
@@ -377,11 +391,15 @@ class WalletSyncSlRecoveryTest(unittest.TestCase):
                     "type": "STOP_MARKET",
                     "side": "sell",
                     "amount": 0.1,
+                    # Adequate trigger: only the partial amount disqualifies it.
+                    "stopPrice": 1980.0,
                     "info": {"reduceOnly": True, "type": "STOP_MARKET"},
                 }
             ],
             place_hard_sl=MagicMock(
-                return_value=_valid_hard_sl_ack("ETH/USDT", "sell", 0.5, "full-sl")
+                return_value=_valid_hard_sl_ack(
+                    "ETH/USDT", "sell", 0.5, "full-sl", stop_price=1980.0
+                )
             ),
         )
 
@@ -771,6 +789,7 @@ class WalletSyncHardeningTest(unittest.TestCase):
                 "status": "PARTIAL_FILL_PENDING",
                 "partial_fill_pending": True,
                 "partial_fill_started_at": started_at,
+                "sl": 297.0,
                 "is_shadow": False,
                 "open_time": datetime.now(),
                 "entry_exchange_order_id": "entry-ord-1",
@@ -796,6 +815,7 @@ class WalletSyncHardeningTest(unittest.TestCase):
                     "type": "STOP_MARKET",
                     "side": "sell",
                     "amount": 4.0,
+                    "stopPrice": 297.0,
                     "info": {"reduceOnly": True},
                 },
             ],
@@ -887,6 +907,7 @@ class WalletSyncHardeningTest(unittest.TestCase):
                     "type": "STOP_MARKET",
                     "side": "sell",
                     "amount": 0.2,
+                    "stopPrice": 1980.0,
                     "info": {"reduceOnly": True},
                 }
             ],
@@ -899,7 +920,7 @@ class WalletSyncHardeningTest(unittest.TestCase):
     @patch("core.bot_wallet_sync.Config.PAPER_MODE", False)
     def test_sl_repair_places_new_sl_before_cancelling_stale_one(self):
         bot, calls = self._insufficient_sl_bot(
-            _valid_hard_sl_ack("ETH/USDT", "sell", 0.5, "new-sl")
+            _valid_hard_sl_ack("ETH/USDT", "sell", 0.5, "new-sl", stop_price=1980.0)
         )
 
         sync_wallet(bot)
@@ -965,7 +986,9 @@ class WalletSyncHardeningTest(unittest.TestCase):
                 old_orders = bot.execution.fetch_open_orders("ETH/USDT")
                 sync_wallet(bot)
                 attempted_id = calls.place_hard_sl.call_args.kwargs["client_order_id"]
-                replacement = _valid_hard_sl_ack("ETH/USDT", "sell", 0.5, "new-sl")
+                replacement = _valid_hard_sl_ack(
+                    "ETH/USDT", "sell", 0.5, "new-sl", stop_price=1980.0
+                )
                 replacement["clientOrderId"] = attempted_id
                 bot.execution.fetch_open_orders = MagicMock(
                     return_value=old_orders + [replacement]
@@ -1114,6 +1137,7 @@ class WalletSyncHardeningTest(unittest.TestCase):
                     "type": "STOP_MARKET",
                     "side": "sell",
                     "amount": 2.0,
+                    "stopPrice": 99.0,
                     "info": {"reduceOnly": True},
                 }
             ],
@@ -1127,6 +1151,86 @@ class WalletSyncHardeningTest(unittest.TestCase):
         self.assertEqual(trade.get("size_usd"), 200.0)
         self.assertEqual(trade.get("entry"), 100.0)
         bot.execution.place_hard_sl.assert_not_called()
+
+
+class WalletTriggerCoverageTest(unittest.TestCase):
+    _insufficient_sl_bot = WalletSyncHardeningTest._insufficient_sl_bot
+    _base_bot = WalletSyncSlRecoveryTest._base_bot
+
+    @patch("core.bot_wallet_sync.Config.PAPER_MODE", False)
+    def test_invalid_replacement_trigger_does_not_cancel_stale_stop(self):
+        for fields in ({}, {"stopPrice": 1900}, {"triggerPrice": "NaN"}):
+            with self.subTest(fields=fields):
+                ack = _valid_hard_sl_ack("ETH/USDT", "sell", 0.5, "new-sl")
+                ack.update(fields)
+                bot, calls = self._insufficient_sl_bot(ack)
+                sync_wallet(bot)
+                trade = bot.active_trades["ETH/USDT"]
+                self.assertTrue(bot.halt_system_active)
+                self.assertEqual(trade["status"], "HARD_SL_UNPROTECTED")
+                self.assertEqual(trade["sl_exchange_order_id"], "old-sl")
+                self.assertEqual(trade["sl_client_order_id"], "SL_old")
+                self.assertEqual(trade.get("sl_repair_count", 0), 0)
+                self.assertEqual(trade["hard_sl_attach_fail_count"], 1)
+                calls.cancel_order.assert_not_called()
+
+    @patch("core.bot_wallet_sync.Config.PAPER_MODE", False)
+    def test_discovery_and_verification_reject_weak_triggers_accept_stronger(self):
+        for recorded in (False, True):
+            for side, trigger, adequate in (
+                ("BUY", 1900, False),
+                ("BUY", 2010, True),
+                ("SELL", 2100, False),
+                ("SELL", 1900, True),
+            ):
+                with self.subTest(recorded=recorded, side=side, trigger=trigger):
+                    bot, calls = self._insufficient_sl_bot(None)
+                    trade = bot.active_trades["ETH/USDT"]
+                    trade.update(side=side, sl=1980 if side == "BUY" else 2020)
+                    if not recorded:
+                        trade.pop("sl_exchange_order_id")
+                    stop = _valid_hard_sl_ack(
+                        "ETH/USDT",
+                        "sell" if side == "BUY" else "buy",
+                        0.5,
+                        "old-sl",
+                    )
+                    stop.update(stopPrice=trigger, clientOrderId="SL_old")
+                    bot.execution.fetch_open_orders = MagicMock(return_value=[stop])
+                    bot.execution.fetch_positions = lambda: [
+                        {
+                            "symbol": "ETH/USDT",
+                            "contracts": 0.5,
+                            "side": "long" if side == "BUY" else "short",
+                            "entryPrice": 2000,
+                        }
+                    ]
+                    sync_wallet(bot)
+                    if adequate:
+                        calls.place_hard_sl.assert_not_called()
+                        self.assertEqual(trade["sl_exchange_order_id"], "old-sl")
+                        self.assertFalse(getattr(bot, "halt_system_active", False))
+                    else:
+                        calls.place_hard_sl.assert_called_once()
+                        self.assertTrue(bot.halt_system_active)
+                    calls.cancel_order.assert_not_called()
+
+    def test_paper_and_shadow_skip_hard_sl_recovery(self):
+        from core.bot_wallet_sync import _ensure_hard_sl_attached
+
+        for paper, shadow in ((True, False), (False, True)):
+            with (
+                self.subTest(paper=paper, shadow=shadow),
+                patch("core.bot_wallet_sync.Config.PAPER_MODE", paper),
+            ):
+                bot, calls = self._insufficient_sl_bot({"id": "no-trigger"})
+                trade = bot.active_trades["ETH/USDT"]
+                trade["is_shadow"] = shadow
+                before = dict(trade)
+                self.assertFalse(_ensure_hard_sl_attached(bot, "ETH/USDT", trade, {}))
+                self.assertEqual(trade, before)
+                calls.place_hard_sl.assert_not_called()
+                calls.cancel_order.assert_not_called()
 
 
 if __name__ == "__main__":

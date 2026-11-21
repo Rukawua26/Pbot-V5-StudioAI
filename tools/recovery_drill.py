@@ -57,7 +57,9 @@ class DrillExecution:
     def fetch_ticker(self, _symbol):
         return {"last": 49950.0}
 
-    def place_hard_sl(self, symbol, side, amount, stop_price, client_order_id=None, params=None):
+    def place_hard_sl(
+        self, symbol, side, amount, stop_price, client_order_id=None, params=None
+    ):
         self.place_hard_sl_calls.append(
             {
                 "symbol": symbol,
@@ -77,6 +79,7 @@ class DrillExecution:
             "side": sl_side,
             "amount": amount,
             "status": "open",
+            "stopPrice": stop_price,
             "info": {"reduceOnly": True},
         }
 
@@ -198,8 +201,12 @@ def run_recovery_drill() -> dict:
     primary["scenarios"] = scenarios
     primary["summary"] = {
         "scenarios": len(scenarios),
-        "passed": sum(1 for row in scenarios if row.get("ok") and row.get("within_target")),
-        "failed": sum(1 for row in scenarios if not (row.get("ok") and row.get("within_target"))),
+        "passed": sum(
+            1 for row in scenarios if row.get("ok") and row.get("within_target")
+        ),
+        "failed": sum(
+            1 for row in scenarios if not (row.get("ok") and row.get("within_target"))
+        ),
     }
     append_runtime_metric(
         "recovery_drill",

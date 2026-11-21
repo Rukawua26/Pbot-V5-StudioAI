@@ -12,10 +12,14 @@ from core.reconciliation import (
 
 
 def _valid_hard_sl_ack(
-    symbol: str, sl_side: str, amount: float, order_id: str = "sl-1"
+    symbol: str,
+    sl_side: str,
+    amount: float,
+    order_id: str = "sl-1",
+    stop_price: float | None = None,
 ) -> dict:
-    """ACK estructuralmente válido para hard_sl_ack_looks_valid."""
-    return {
+    """ACK estructuralmente válido; con stop_price prueba también el trigger."""
+    ack = {
         "id": order_id,
         "symbol": symbol,
         "type": "STOP_MARKET",
@@ -24,6 +28,20 @@ def _valid_hard_sl_ack(
         "status": "open",
         "info": {"reduceOnly": True},
     }
+    if stop_price is not None:
+        ack["stopPrice"] = stop_price
+    return ack
+
+
+def _echo_hard_sl(*order_ids: str):
+    """place_hard_sl mock whose ACK echoes the requested trigger, as Binance does."""
+    ids = iter(order_ids)
+
+    def _place(symbol, side, amount, stop_price, **_kwargs):
+        sl_side = "sell" if str(side).upper() == "BUY" else "buy"
+        return _valid_hard_sl_ack(symbol, sl_side, amount, next(ids), stop_price)
+
+    return MagicMock(side_effect=_place)
 
 
 class ReconciliationTest(unittest.TestCase):
@@ -213,6 +231,8 @@ class ReconciliationTest(unittest.TestCase):
                     "side": "SELL",
                     "reduceOnly": True,
                     "amount": 0.5,
+                    # Tighter than the adopted orphan SL (2941): valid coverage.
+                    "stopPrice": 2945.0,
                     "clientOrderId": "S_EXISTING",
                 }
             ],
@@ -256,9 +276,7 @@ class ReconciliationTest(unittest.TestCase):
                 }
             ],
             fetch_open_orders=lambda: [],
-            place_hard_sl=MagicMock(
-                return_value=_valid_hard_sl_ack("ETH/USDT", "sell", 0.5, "sl-confirmed")
-            ),
+            place_hard_sl=_echo_hard_sl("sl-confirmed"),
             fetch_ticker=lambda s: {"last": 2950},
         )
         bot.get_current_balance = lambda: 100.0
@@ -1095,12 +1113,7 @@ class RealBootstrapReconciliationFailureTest(unittest.TestCase):
             ),
             fetch_open_orders=MagicMock(return_value=[]),
             fetch_ticker=MagicMock(return_value={"last": 50050}),
-            place_hard_sl=MagicMock(
-                side_effect=[
-                    _valid_hard_sl_ack("BTC/USDT", "sell", 0.1, "sl-buy"),
-                    _valid_hard_sl_ack("BTC/USDT", "buy", 0.1, "sl-sell"),
-                ]
-            ),
+            place_hard_sl=_echo_hard_sl("sl-buy", "sl-sell"),
         )
         bot = self._bot(execution)
 
@@ -1119,6 +1132,61 @@ class RealBootstrapReconciliationFailureTest(unittest.TestCase):
         self.assertEqual(bot.brain.save_active_trade_state.call_count, 2)
         bot.brain.delete_active_trade_state.assert_not_called()
         self.assertEqual(mocked_tg.call_count, 2)
+
+
+class BootstrapTriggerCoverageTest(unittest.TestCase):
+    _bot = RealBootstrapReconciliationFailureTest._bot
+
+    @patch("core.reconciliation.send_telegram_msg")
+    @patch("core.reconciliation.Config.PAPER_MODE", False)
+    @patch("core.reconciliation.OperationalConfig.ORPHAN_SL_ATR_MULTIPLIER", 2.0)
+    def test_bootstrap_discovery_and_new_ack_require_adequate_trigger(self, telegram):
+        # The existing bootstrap target is 98 for BUY, 102 for SELL (entry/market 100).
+        for side, trigger, adequate in (
+            ("BUY", None, False),
+            ("BUY", 90, False),
+            ("BUY", 105, True),
+            ("SELL", 110, False),
+            ("SELL", 95, True),
+        ):
+            with self.subTest(side=side, trigger=trigger):
+                stop = _valid_hard_sl_ack(
+                    "ETH/USDT",
+                    "sell" if side == "BUY" else "buy",
+                    0.5,
+                    "existing-sl",
+                )
+                if trigger is not None:
+                    stop["stopPrice"] = trigger
+                execution = SimpleNamespace(
+                    fetch_positions=MagicMock(
+                        return_value=[
+                            {
+                                "symbol": "ETH/USDT",
+                                "contracts": 0.5,
+                                "side": "long" if side == "BUY" else "short",
+                                "entryPrice": 100,
+                            }
+                        ]
+                    ),
+                    fetch_open_orders=MagicMock(return_value=[stop]),
+                    fetch_ticker=MagicMock(return_value={"last": 100}),
+                    place_hard_sl=MagicMock(return_value=dict(stop, id="replacement")),
+                )
+                bot = self._bot(execution)
+                reconcile_bootstrap_state(bot)
+                trade = bot.active_trades["ETH/USDT"]
+                if adequate:
+                    execution.place_hard_sl.assert_not_called()
+                    self.assertEqual(trade["sl_exchange_order_id"], "existing-sl")
+                    self.assertEqual(trade["status"], "OPEN")
+                    self.assertFalse(bot.halt_system_active)
+                else:
+                    execution.place_hard_sl.assert_called_once()
+                    self.assertEqual(trade["status"], "ADOPTED_UNPROTECTED")
+                    self.assertNotIn("sl_exchange_order_id", trade)
+                    self.assertTrue(bot.halt_system_active)
+                self.assertEqual(bot.brain.save_active_trade_state.call_count, 1)
 
 
 class HaltRecoveryTest(unittest.TestCase):

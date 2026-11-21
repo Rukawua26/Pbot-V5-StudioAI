@@ -278,6 +278,8 @@ class ExecuteOrderCoverageTest(unittest.TestCase):
                         "type": "STOP_MARKET",
                         "side": "sell" if str(side).lower() == "buy" else "buy",
                         "amount": amount,
+                        # Binance echoes the requested trigger in the ACK.
+                        "stopPrice": stop_price,
                         "status": "open",
                         "info": {"reduceOnly": True},
                     }
@@ -868,6 +870,52 @@ class ExecuteOrderCoverageTest(unittest.TestCase):
             self.assertEqual(called_fail_safe["count"], 1)
         finally:
             te_mod._fail_safe_close_when_sl_missing = orig
+
+    @patch("core.trade_entry.Config.PAPER_MODE", False)
+    @patch("core.trade_entry.send_telegram_msg")
+    @patch("core.trade_entry.shadow_logger.is_trading_halted", return_value=False)
+    def test_unproven_hard_sl_trigger_aborts_entry_before_crediting_protection(
+        self, _, _tg
+    ):
+        from tests.test_bot_guardian_hard_sl import _valid_hard_sl_ack
+
+        for fields in ({}, {"stopPrice": 90}, {"triggerPrice": "NaN"}):
+            with self.subTest(fields=fields):
+                bot = self._min_bot()
+                bot.execution.create_precision_order = MagicMock(
+                    return_value={
+                        "id": "entry",
+                        "status": "closed",
+                        "filled": 1,
+                        "average": 100,
+                    }
+                )
+                ack = _valid_hard_sl_ack("BTC/USDT", "sell", 1)
+                ack.update(fields)
+                bot.execution.place_hard_sl = MagicMock(return_value=ack)
+                with (
+                    patch(
+                        "core.trade_entry._fail_safe_close_when_sl_missing",
+                        return_value=True,
+                    ) as close,
+                    patch("core.trade_entry.append_execution_event") as event,
+                ):
+                    result = execute_order(
+                        bot,
+                        "BTC/USDT",
+                        "BUY",
+                        100,
+                        1,
+                        is_shadow=False,
+                        context=self._ctx(),
+                    )
+                self.assertEqual(result, "ENTRY_ABORTED_NO_HARD_SL")
+                close.assert_called_once_with(bot, "BTC/USDT", "BUY", 1.0)
+                self.assertNotIn("BTC/USDT", bot.active_trades)
+                self.assertNotIn(
+                    "ORDER_PROTECTION_ATTACHED",
+                    [c.args[1] for c in event.call_args_list],
+                )
 
     @patch("core.trade_entry.Config.PAPER_MODE", False)
     @patch("core.trade_entry.send_telegram_msg")

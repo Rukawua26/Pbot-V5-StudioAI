@@ -12,10 +12,14 @@ from core.time_utils import utc_now, utc_now_iso
 
 
 def _valid_hard_sl_ack(
-    symbol: str, sl_side: str, amount: float, order_id: str = "new-sl"
+    symbol: str,
+    sl_side: str,
+    amount: float,
+    order_id: str = "new-sl",
+    stop_price: float | None = None,
 ) -> dict:
-    """ACK estructuralmente válido para hard_sl_ack_looks_valid."""
-    return {
+    """ACK estructuralmente válido; con stop_price prueba también el trigger."""
+    ack = {
         "id": order_id,
         "symbol": symbol,
         "type": "STOP_MARKET",
@@ -24,6 +28,9 @@ def _valid_hard_sl_ack(
         "status": "open",
         "info": {"reduceOnly": True},
     }
+    if stop_price is not None:
+        ack["stopPrice"] = stop_price
+    return ack
 
 
 class _PredictProbaModel:
@@ -242,7 +249,9 @@ class SmartExitConfidenceGuardrailsTest(unittest.TestCase):
         bot.execution = SimpleNamespace(
             fetch_ticker=MagicMock(return_value={"last": 1.02}),
             place_hard_sl=MagicMock(
-                return_value=_valid_hard_sl_ack("XPL/USDT", "sell", 1.0, "new-sl")
+                return_value=_valid_hard_sl_ack(
+                    "XPL/USDT", "sell", 1.0, "new-sl", stop_price=1.01
+                )
             ),
             cancel_order=MagicMock(return_value={"id": "old-sl", "status": "canceled"}),
         )

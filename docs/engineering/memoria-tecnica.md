@@ -37,6 +37,41 @@ Fuente versionada para cambios criticos, decisiones de diseno, invariantes y reg
 
 ## Cambios Criticos Registrados
 
+### 2026-11-20 - REAL: un stop solo cuenta como Hard SL si su trigger cubre el SL
+
+Hallazgo (`odd/tasks/real-stop-risk-hardening.md`, S1/T1): la validacion de stops
+revisaba id, estado, simbolo, lado, tipo, reduceOnly y cantidad, pero nunca el precio
+de disparo. Un STOP_MARKET muy lejano, o sin trigger legible, se aceptaba como
+proteccion en entrada, enmienda del guardian, wallet sync y reconciliacion de arranque.
+
+Cambios:
+
+- `core/execution_safety.py:hard_sl_trigger_adequate` lee `triggerPrice`/`stopPrice`
+  normalizados y crudos (`info`), nunca `price`. Faltante, no finito, no positivo o
+  contradictorio entre campos: no prueba cobertura. Un stop SELL (protege un long) no
+  puede quedar mas de un tick por debajo del SL objetivo; uno BUY, mas de un tick por
+  encima. Stops mas protectores, incluido trailing en ganancia, se aceptan.
+- `hard_sl_ack_looks_valid` recibe `expected_stop_price` y `price_tick`; omitirlos
+  conserva la validacion estructural legacy. Los cuatro ACK de REAL los pasan.
+- `price_tick_for_symbol` toma el tick de `PRICE_FILTER` del market ya cargado (sin
+  red); sin metadata devuelve 0 y la comparacion es estricta. El tick absorbe el
+  redondeo de `price_to_precision` en `place_hard_sl`.
+- Wallet (`_hard_sl_order_covers_trade`) y bootstrap (`_find_existing_orphan_stop`)
+  solo adoptan stops existentes con trigger adecuado respecto de `trade["sl"]`; si no,
+  se repara con crear-validar-cancelar: un reemplazo invalido nunca cancela el viejo.
+
+Regla preventiva:
+
+- `hard_sl_protective_order` sigue siendo solo estructural a proposito: el cierre de
+  emergencia (`execution_service.py`) lo usa para CONSERVAR stops existentes. No
+  endurecerlo: cancelaria protecciones por falta de prueba de nivel. Para afirmar
+  cobertura, usar `hard_sl_trigger_adequate`.
+
+Validacion: RED observado por modulo (pure validator TypeError; guardian 3, entrada 3,
+bootstrap 3, wallet 4 fallos + 3 errores). GREEN por modulo: execution_safety,
+guardian 6, reconciliation 42, wallet 31, execute_order 62. Fixtures validos
+existentes ahora llevan el trigger esperado (el mock de Binance lo devuelve en el ACK).
+
 ### 2026-11-18 - SHADOW: PnL y Hard SL alineables con REAL
 
 Hallazgo (`odd/tasks/shadow-telemetry-integrity.md`, S8/T8): el guardian calculaba el

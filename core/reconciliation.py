@@ -5,7 +5,11 @@ import traceback
 
 from config import Config
 from core.config.operational import OperationalConfig
-from core.execution_safety import hard_sl_ack_looks_valid, sl_side_for_trade_side
+from core.execution_safety import (
+    hard_sl_ack_looks_valid,
+    price_tick_for_symbol,
+    sl_side_for_trade_side,
+)
 from core.execution_telemetry import append_execution_event
 from core.symbol_utils import normalize_position_symbol
 from core.time_utils import parse_datetime_utc, utc_now, utc_now_iso
@@ -140,14 +144,29 @@ def _bool_close_position(order: dict) -> bool:
     return str(raw).lower() in {"true", "1", "yes"}
 
 
-def _find_existing_orphan_stop(open_orders_by_symbol: dict, symbol: str, side: str):
+def _find_existing_orphan_stop(
+    open_orders_by_symbol: dict,
+    symbol: str,
+    side: str,
+    expected_stop_price: float,
+    price_tick: float = 0.0,
+):
     expected_side = "SELL" if str(side).upper() == "BUY" else "BUY"
-    from core.execution_safety import hard_sl_protective_order
+    from core.execution_safety import hard_sl_protective_order, hard_sl_trigger_adequate
 
     for order in open_orders_by_symbol.get(symbol, []) or []:
         if not hard_sl_protective_order(order, {"side": side}):
             continue
-        if str(order.get("side") or "").upper() == expected_side:
+        if str(order.get("side") or "").upper() != expected_side:
+            continue
+        # A far-away or unreadable trigger is not coverage for the adopted SL.
+        trigger_ok, _ = hard_sl_trigger_adequate(
+            order,
+            expected_sl_side=expected_side.lower(),
+            expected_stop_price=expected_stop_price,
+            price_tick=price_tick,
+        )
+        if trigger_ok:
             return order
     return None
 
@@ -498,8 +517,11 @@ def reconcile_bootstrap_state(bot):
             )
             adopted_trade["entry_client_order_id"] = entry_coid
             adopted_trade["sl_client_order_id"] = sl_coid
+            price_tick = price_tick_for_symbol(
+                getattr(bot.execution, "exchange", None), symbol
+            )
             existing_stop = _find_existing_orphan_stop(
-                open_orders_by_symbol, symbol, info["side"]
+                open_orders_by_symbol, symbol, info["side"], sl, price_tick
             )
             if existing_stop:
                 stop_amount_raw = existing_stop.get("amount") or 0
@@ -551,6 +573,8 @@ def reconcile_bootstrap_state(bot):
                     expected_symbol=symbol,
                     expected_sl_side=sl_side_for_trade_side(orphan_side),
                     expected_amount=amount,
+                    expected_stop_price=sl,
+                    price_tick=price_tick,
                 )
                 if sl_order and sl_ack_ok:
                     adopted_trade["sl_exchange_order_id"] = sl_order.get("id")

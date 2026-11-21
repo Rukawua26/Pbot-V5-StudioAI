@@ -11,10 +11,14 @@ from core.trade_manager import execute_order
 
 
 def _valid_hard_sl_ack(
-    symbol: str, sl_side: str, amount: float, order_id: str = "sl-1"
+    symbol: str,
+    sl_side: str,
+    amount: float,
+    order_id: str = "sl-1",
+    stop_price: float | None = None,
 ) -> dict:
-    """ACK estructuralmente válido para hard_sl_ack_looks_valid."""
-    return {
+    """ACK estructuralmente válido; con stop_price prueba también el trigger."""
+    ack = {
         "id": order_id,
         "symbol": symbol,
         "type": "STOP_MARKET",
@@ -23,6 +27,9 @@ def _valid_hard_sl_ack(
         "status": "open",
         "info": {"reduceOnly": True},
     }
+    if stop_price is not None:
+        ack["stopPrice"] = stop_price
+    return ack
 
 
 class AdvancedRuntimeFlowsTest(unittest.TestCase):
@@ -297,7 +304,9 @@ class AdvancedRuntimeFlowsTest(unittest.TestCase):
                 }
             ),
             place_hard_sl=MagicMock(
-                return_value=_valid_hard_sl_ack("SOL/USDT", "sell", 4.0, "sl-1")
+                return_value=_valid_hard_sl_ack(
+                    "SOL/USDT", "sell", 4.0, "sl-1", stop_price=99.0
+                )
             ),
         )
 

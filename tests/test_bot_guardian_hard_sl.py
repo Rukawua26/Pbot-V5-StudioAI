@@ -5,10 +5,14 @@ from unittest.mock import MagicMock, patch
 
 
 def _valid_hard_sl_ack(
-    symbol: str, sl_side: str, amount: float, order_id: str = "new-sl"
+    symbol: str,
+    sl_side: str,
+    amount: float,
+    order_id: str = "new-sl",
+    stop_price: float | None = None,
 ) -> dict:
-    """ACK estructuralmente válido para hard_sl_ack_looks_valid."""
-    return {
+    """ACK estructuralmente válido; con stop_price prueba también el trigger."""
+    ack = {
         "id": order_id,
         "symbol": symbol,
         "type": "STOP_MARKET",
@@ -17,6 +21,9 @@ def _valid_hard_sl_ack(
         "status": "open",
         "info": {"reduceOnly": True},
     }
+    if stop_price is not None:
+        ack["stopPrice"] = stop_price
+    return ack
 
 
 class GuardianHardSlSyncTest(unittest.TestCase):
@@ -71,7 +78,9 @@ class GuardianHardSlSyncTest(unittest.TestCase):
             "sl_amend_count": 1,
         }
         bot = self._bot(
-            MagicMock(return_value=_valid_hard_sl_ack("BTC/USDT", "buy", 0.2))
+            MagicMock(
+                return_value=_valid_hard_sl_ack("BTC/USDT", "buy", 0.2, stop_price=99.0)
+            )
         )
 
         _sync_tightened_hard_sl(bot, "BTC/USDT", trade, previous_sl=100.0)
@@ -97,7 +106,11 @@ class GuardianHardSlSyncTest(unittest.TestCase):
             "sl_client_order_id": "SL_BASE",
         }
         bot = self._bot(
-            MagicMock(return_value=_valid_hard_sl_ack("BTC/USDT", "sell", 0.2))
+            MagicMock(
+                return_value=_valid_hard_sl_ack(
+                    "BTC/USDT", "sell", 0.2, stop_price=101.0
+                )
+            )
         )
         bot.execution.cancel_order.side_effect = RuntimeError("cancel ambiguous")
 
@@ -141,6 +154,69 @@ class GuardianHardSlSyncTest(unittest.TestCase):
         self.assertEqual(call_args[1], "HARD_SL_AMEND_FAILED_HALT")
         payload = call_args[2]
         self.assertIn("SIDE_MISMATCH", payload["ack_reason"])
+
+    @patch("core.bot_guardian.Config.PAPER_MODE", False)
+    @patch("core.bot_guardian.append_execution_event")
+    def test_unproven_trigger_amendment_keeps_previous_stop_and_identity(self, event):
+        from core.bot_guardian import _sync_tightened_hard_sl
+
+        for fields in ({}, {"stopPrice": 100.89}, {"triggerPrice": "NaN"}):
+            with self.subTest(fields=fields):
+                trade = {
+                    "side": "BUY",
+                    "sl": 101.0,
+                    "amount": 0.2,
+                    "sl_exchange_order_id": "old-sl",
+                    "sl_client_order_id": "SL_BASE",
+                }
+                ack = _valid_hard_sl_ack("BTC/USDT", "sell", 0.2)
+                ack.update(fields)
+                bot = self._bot(MagicMock(return_value=ack))
+                bot.execution.exchange = SimpleNamespace(
+                    markets={
+                        "BTC/USDT": {
+                            "info": {
+                                "filters": [
+                                    {"filterType": "PRICE_FILTER", "tickSize": "0.1"}
+                                ]
+                            }
+                        }
+                    }
+                )
+                _sync_tightened_hard_sl(bot, "BTC/USDT", trade, previous_sl=100.0)
+                self.assertTrue(bot.halt_system_active)
+                self.assertEqual(trade["status"], "HARD_SL_AMEND_FAILED")
+                self.assertEqual(trade["sl_exchange_order_id"], "old-sl")
+                self.assertEqual(trade["sl_client_order_id"], "SL_BASE")
+                self.assertNotIn("sl_amend_count", trade)
+                bot.execution.cancel_order.assert_not_called()
+                bot.brain.save_active_trade_state.assert_called_once_with(
+                    "BTC/USDT", trade
+                )
+
+    def test_paper_and_shadow_amendments_do_not_place_or_validate_orders(self):
+        from core.bot_guardian import _sync_tightened_hard_sl
+
+        for paper, shadow in ((True, False), (False, True)):
+            with (
+                self.subTest(paper=paper, shadow=shadow),
+                patch("core.bot_guardian.Config.PAPER_MODE", paper),
+            ):
+                trade = {
+                    "side": "BUY",
+                    "sl": 101,
+                    "amount": 1,
+                    "sl_exchange_order_id": "old-sl",
+                    "is_shadow": shadow,
+                }
+                before = dict(trade)
+                bot = self._bot(MagicMock(return_value={"id": "missing-trigger"}))
+                _sync_tightened_hard_sl(bot, "BTC/USDT", trade, previous_sl=100)
+                self.assertEqual(trade, before)
+                self.assertFalse(bot.halt_system_active)
+                bot.execution.place_hard_sl.assert_not_called()
+                bot.execution.cancel_order.assert_not_called()
+                bot.brain.save_active_trade_state.assert_not_called()
 
 
 if __name__ == "__main__":

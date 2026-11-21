@@ -3,7 +3,11 @@ import time
 from contextlib import nullcontext
 
 from config import Config
-from core.execution_safety import hard_sl_ack_looks_valid, sl_side_for_trade_side
+from core.execution_safety import (
+    hard_sl_ack_looks_valid,
+    price_tick_for_symbol,
+    sl_side_for_trade_side,
+)
 from core.execution_telemetry import append_execution_event
 from core.kanban_sync import async_actualizar_pnl, async_mover_tarjeta
 from core.runtime_metrics import append_runtime_metric
@@ -81,6 +85,10 @@ def _sync_tightened_hard_sl(bot, symbol: str, trade: dict, previous_sl: float) -
         expected_symbol=symbol,
         expected_sl_side=sl_side_for_trade_side(trade_side),
         expected_amount=amount,
+        expected_stop_price=new_sl,
+        price_tick=price_tick_for_symbol(
+            getattr(bot.execution, "exchange", None), symbol
+        ),
     )
     if not new_order or not sl_ack_ok:
         ack_detail = sl_ack_reason or str(

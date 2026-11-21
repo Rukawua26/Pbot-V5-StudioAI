@@ -319,5 +319,113 @@ class HardSlProtectiveOrderTest(unittest.TestCase):
         self.assertTrue(hard_sl_protective_order(order, {"side": "SELL"}))
 
 
+class HardSlTriggerValidationTest(unittest.TestCase):
+    def _validate(self, fields, side="sell", target=99.0, tick=0.1):
+        ack = _valid_ack(sl_side=side)
+        ack.update(fields)
+        return hard_sl_ack_looks_valid(
+            ack,
+            expected_symbol="BTC/USDT",
+            expected_sl_side=side,
+            expected_amount=0.5,
+            expected_stop_price=target,
+            price_tick=tick,
+        )
+
+    def test_normalized_and_raw_trigger_fields_are_accepted(self):
+        for fields in (
+            {"triggerPrice": "99"},
+            {"stopPrice": 99},
+            {"info": {"reduceOnly": True, "triggerPrice": "99"}},
+            {"info": {"reduceOnly": True, "stopPrice": "99"}},
+            {
+                "triggerPrice": None,
+                "info": {"reduceOnly": True, "stopPrice": "99"},
+            },
+            {"triggerPrice": 99, "stopPrice": "99.0"},
+        ):
+            with self.subTest(fields=fields):
+                self.assertEqual(self._validate(fields), (True, ""))
+
+    def test_missing_trigger_never_uses_generic_price(self):
+        self.assertEqual(
+            self._validate({"price": 99}), (False, "HARD_SL_TRIGGER_MISSING")
+        )
+
+    def test_invalid_trigger_fails_even_with_another_valid_field(self):
+        for value in ("bad", True, 0, -1, "NaN", "Infinity", "-Infinity"):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    self._validate({"triggerPrice": 99, "stopPrice": value}),
+                    (False, "HARD_SL_TRIGGER_INVALID"),
+                )
+
+    def test_conflicting_fields_are_not_proof_even_within_one_tick(self):
+        for fields in (
+            {"triggerPrice": 99, "stopPrice": 99.01},
+            {
+                "triggerPrice": 99,
+                "info": {"reduceOnly": True, "stopPrice": 98},
+            },
+        ):
+            with self.subTest(fields=fields):
+                self.assertEqual(
+                    self._validate(fields), (False, "HARD_SL_TRIGGER_CONTRADICTORY")
+                )
+
+    def test_directional_price_tick_boundary(self):
+        for side, target, trigger, expected in (
+            ("sell", 99, 98.9, True),
+            ("sell", 99, 98.899, False),
+            ("buy", 101, 101.1, True),
+            ("buy", 101, 101.101, False),
+        ):
+            with self.subTest(side=side, trigger=trigger):
+                self.assertEqual(
+                    self._validate({"stopPrice": trigger}, side, target),
+                    (True, "") if expected else (False, "HARD_SL_TRIGGER_TOO_WEAK"),
+                )
+
+    def test_stronger_profitable_trailing_stops_are_accepted(self):
+        self.assertEqual(self._validate({"stopPrice": 110}), (True, ""))
+        self.assertEqual(self._validate({"stopPrice": 90}, "buy", 101), (True, ""))
+
+    def test_invalid_expected_price_and_tick_fail_closed(self):
+        for value in (None, True, 0, -1, "NaN", "Infinity", "bad"):
+            with self.subTest(target=value):
+                self.assertEqual(
+                    self._validate({"stopPrice": 99}, target=value),
+                    (False, "HARD_SL_EXPECTED_STOP_INVALID"),
+                )
+        for tick in (True, -1, "NaN", "Infinity", "bad", None):
+            with self.subTest(tick=tick):
+                self.assertEqual(
+                    self._validate({"stopPrice": 99}, tick=tick),
+                    (False, "HARD_SL_PRICE_TICK_INVALID"),
+                )
+
+    def test_no_tick_metadata_means_strict_price_comparison(self):
+        self.assertEqual(self._validate({"stopPrice": 99}, tick=0), (True, ""))
+        self.assertEqual(
+            self._validate({"stopPrice": 98.999999}, tick=0),
+            (False, "HARD_SL_TRIGGER_TOO_WEAK"),
+        )
+
+    def test_emergency_close_retains_structural_stops_without_trigger_proof(self):
+        from unittest.mock import MagicMock
+
+        from core.execution_service import ExecutionService
+
+        service = MagicMock(spec=ExecutionService)
+        service.fetch_open_orders.return_value = [
+            dict(_valid_ack(), id="missing-trigger"),
+            dict(_valid_ack(), id="weak-trigger", stopPrice=1),
+            {"id": "entry", "type": "limit"},
+        ]
+        service._call_exchange_account.return_value = {"last": 0}
+        ExecutionService._close_position_chase(service, "BTC/USDT", "BUY", 0.5)
+        service.cancel_order.assert_called_once_with("BTC/USDT", "entry")
+
+
 if __name__ == "__main__":
     unittest.main()

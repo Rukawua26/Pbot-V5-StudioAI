@@ -6,7 +6,11 @@ from typing import Any
 import core.trade_helpers as _trade_helpers
 from config import Config
 from core.cooldown_state import is_symbol_in_cooldown, set_symbol_cooldown
-from core.execution_safety import hard_sl_ack_looks_valid, sl_side_for_trade_side
+from core.execution_safety import (
+    hard_sl_ack_looks_valid,
+    price_tick_for_symbol,
+    sl_side_for_trade_side,
+)
 from core.execution_telemetry import append_execution_event
 from core.kanban_sync import async_crear_tarjeta
 from core.reconciliation import (
@@ -1216,6 +1220,10 @@ def execute_order(
                     expected_symbol=symbol,
                     expected_sl_side=sl_side_for_trade_side(side),
                     expected_amount=filled_amount,
+                    expected_stop_price=sl_val,
+                    price_tick=price_tick_for_symbol(
+                        getattr(bot.execution, "exchange", None), symbol
+                    ),
                 )
                 if not sl_order or not sl_ack_ok:
                     sl_error = sl_ack_reason or str(
