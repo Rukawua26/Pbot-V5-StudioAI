@@ -30,23 +30,78 @@ Keep each behavior in its own tested and independently verified work-unit commit
   independent verification. Native review follows its user-owned consent and authority. A
   required unavailable check blocks completion; no invented PASS or equivalent retry loop.
 
+- S7: User: "continuemos con el paso util", accepting the prerequisite: "resolver el
+  aislamiento de las pruebas: evitar que importen configuración privada y contener
+  red/escrituras". Validate an offline runner before resuming T2/T3. Preserve S5; do not retry
+  the blocked T1/T11 independent verification as part of this prerequisite.
+
 ## Tasks
 - T0: S1-S6, route parent + two read-only judges, commit: pending - DONE: both assessments
   reviewed, user fallback policy resolved in L2; narrow implementation boundaries recorded in L6.
   No runtime tests performed at this static planning stage.
-- T1: S1/S5/S6, route bounded worker + independent verifier, commit: pending - IN PROGRESS:
-  trigger-aware protective coverage; tests and technical documentation in the same unit.
+- T1: S1/S5/S6, route bounded worker + independent verifier, commit: 17ecb07 - BLOCKED:
+  trigger-aware coverage committed; native review approved/acknowledged, functional gates green.
+  Independent verification unavailable under isolation constraints; no equivalent retry.
   Recovery is phased: A pure validator with bounded tests, then B caller integration and
   deterministic emergency-retention fixtures. Neither phase alone completes T1.
   Risk: item 2 (execution guards), item 3 (shared protection contracts).
-- T2: S2/S3/S5/S6, route bounded worker + independent verifier, commit: pending - PENDING:
-  budget-aware external adoption and verified-protection/HALT/manual fallback.
+- T2: S2/S3/S5/S6, route bounded worker + independent verifier, commit: pending - BLOCKED:
+  read-only map complete; no implementation or RED/GREEN. Worker lacks a background runner
+  and cannot safely import runtime configuration with the current test invocation.
+  Requires a validated offline isolated runner before implementation can resume.
   Risk: item 2 (execution guards), item 3 (wallet/bootstrap protection contracts).
 - T3: S4/S5/S6, route bounded worker + independent verifier, commit: pending - PENDING:
   enforce combined risk budget on final REAL sizing including overrides.
   Risk: item 2 (risk guards), item 3 (shared entry behavior).
 
+- T4: S5/S7, route bounded worker + independent verifier, commit: pending - IN PROGRESS:
+  runner implemented; 8 containment tests green, independent S5/S7 PASS, application smoke
+  3/3 RC0 under current manifest. QA strict remains RC1 for pre-existing tracked .env.example;
+  user authorized this exact baseline exception for local T4 commit/native review, not gate changes.
+  Native review and commit pending; private file remains unread/unchanged/unstaged.
+  Fail closed on unsupported isolation; documented installed-public-software trust boundary.
+  Risk: item 2 (filesystem/network containment), item 5 (test execution environment).
+
 ## Log
+- L14: User selected "Autorizar excepción acotada para T4" (allow_t4_baseline_exception):
+  "Continuar con commit local y revisión nativa solo del runner; conservar explícitamente el
+  QA RC1 por ese archivo preexistente. Sin cambiar el gate, publicar ni tocar T11."
+  This is a baseline-only delivery disposition, not QA PASS or native review consent.
+- L13: QA strict job-3 RC1: staged applied (906 added lines), tracked paths checked;
+  only finding reported: .env.example sensitive tracked file. That path is pre-existing,
+  outside this unit, and was not read, changed or staged. Gate not weakened or rerun.
+  No commit created; five task-owned files staged, T11 excluded. Human disposition required
+  for this baseline policy conflict; functional/independent PASS does not turn QA failure green.
+- L12: T4 worker mwqk5oy0-2-dx8l observed missing-runner RED then 6-test GREEN. Independent
+  initial scope left two gaps: arbitrary untracked Python sources and descendant timeout proof.
+  Targeted correction mwqkkpbx-4-4b1m observed 2 RED failures, then 8-test GREEN; source mounts
+  now require Git-index eligibility within public package allowlist except two exact task files.
+  Synthetic untracked files remain inaccessible/unchanged; pidfd proves detached descendant dies
+  on timeout. Independent mwqkvkms-5-vqij: S5/S7 PASS, RC0, 8 tests in11.573s, no skips.
+  Parent current-manifest smoke job-2 RC0, 3 PAPER/SHADOW tests. joblib warns readonly filesystem
+  and serial fallback; this is NOT parallelism evidence. No T1/T11 proof was rerun.
+  Ruff check passed; format --check RC1 (3 files), deterministic formatter applied, final Ruff
+  check/format RC0 and 8 tests RC0 in12.009s. Full suite not run: bounded runner acceptance only.
+  Four coherent runner/test/doc artifacts; no trading code changed. System/Python installation
+  trees are assumed public software; not a boundary for secrets installed inside those trees.
+- L11: User: "continuemos con el paso util". Parent selected the accepted runner prerequisite,
+  not new trading behavior. Read-only map mwqk0lez-1-2uhu found bwrap available, dotenv import
+  side effects, and non-system Python 3.12 venv dependencies requiring explicit public mounts.
+  Namespace capability probe via env -i/timeout10s/bwrap unshare user,pid,net,ipc,uts returned
+  RC0 with empty stdout/stderr. This proves namespace setup only, NOT runner containment.
+  Full canary/network/read-only/scratch/config-import probes and functional smoke still pending.
+- T2 worker mwptusz7-l-o3i8 returned blocked with zero edits and no tests. Its tools lack
+  bash_background; ordinary configuration imports call load_runtime_env/load_dotenv. Parent
+  confirmed these imports in operational.py and portable_paths.py by source inspection only;
+  tests/__init__.py disables telemetry but not runtime configuration loading. No isolated runner
+  has been validated, so T2 is not implemented or verified. T1/T11 verification was not retried.
+- Resume reconciliation: git confirms T1 commit 17ecb07 and only T11 dirty paths. Prior
+  independent-verification blocker remains; commit/native approval do not establish that proof.
+  Repeated wallet/trade-helper reads were stopped without edits or new tests. T2 read-only map
+  mwptr1u8-k-46t4 identifies wallet network calls under adoption lock, bootstrap balance fetched
+  after adoption, generated wallet identities masking external stops, and guardian local-SL
+  interaction with crossed budget targets. T2 must preserve actual fallback protection level;
+  budget compliance and verified protection are distinct. No T6 operations or result claims.
 - L1: User: "vamos con eso miestras eperamos a t6". Immediate accepted recommendation:
   prioritize REAL protection gaps (stop trigger, external +/-5% adoption, override percentage
   budget), keep bot out of REAL, separate tested/verified local work units. No publishing.
