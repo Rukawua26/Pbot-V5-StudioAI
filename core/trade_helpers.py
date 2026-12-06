@@ -4,6 +4,7 @@ import importlib.util
 import math
 import time
 from contextlib import nullcontext
+from datetime import datetime
 from typing import Any
 
 from config import Config
@@ -15,6 +16,18 @@ from tools.learning import shadow_logger
 from tools.notifier import send_telegram_msg
 
 SIMULATED_WALLET_META_KEY = "simulated_wallet_state_v1"
+
+# Default documentado de `Config.EXIT_RECOVERY_GAP_MINUTES` (S6). Se repite aqui
+# como red de seguridad: si la config llega corrupta no puede servir de fallback.
+EXIT_RECOVERY_GAP_FALLBACK_MINUTES = 30.0
+
+# Origen de la proteccion de un trade abierto (S3). El prefijo es el id falso que
+# usa la ejecucion simulada en `core/execution_adapters.py`.
+SL_PROTECTION_EXCHANGE = "EXCHANGE"
+SL_PROTECTION_PROCESS = "PROCESS"
+SL_PROTECTION_UNVERIFIED = "UNVERIFIED"
+SL_PROTECTION_NONE = "NONE"
+SHADOW_SL_ID_PREFIX = "shadow-sl-"
 
 
 def _module_available(module_name: str) -> bool:
@@ -277,6 +290,121 @@ def exit_pnl_policy(trade: dict[str, Any]) -> tuple[bool, float]:
         else Config.REAL_HARD_SL_PERCENT
     )
     return simulated and not mirror_real, hard_sl_percent
+
+
+def exit_clock_offset_minutes(trade: dict[str, Any]) -> float:
+    """Minutos en que el bot no observo el trade (S1/S7, un unico escalar)."""
+    try:
+        offset = float(trade.get("clock_offset_minutes") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(offset) or offset < 0.0:
+        return 0.0
+    return offset
+
+
+def exit_recovery_gap_minutes(trade: dict[str, Any]) -> float:
+    """Minutos del ultimo hueco de monitoreo registrado en el trade (S2)."""
+    try:
+        gap = float(trade.get("recovery_gap_minutes") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(gap) or gap < 0.0:
+        return 0.0
+    return gap
+
+
+def exit_recovery_gap_at(trade: dict[str, Any]) -> str | None:
+    """Timestamp ISO del ultimo hueco registrado, o None si falta/corrupto (S4)."""
+    raw = trade.get("recovery_gap_at")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return raw
+
+
+def _normalized_order_id(raw: Any) -> str | None:
+    """Id de orden como texto no vacio; cualquier otra cosa se descarta."""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        raw = str(raw)
+    if not isinstance(raw, str):
+        return None
+    raw = raw.strip()
+    return raw or None
+
+
+def _usable_stop_price(value: Any) -> float:
+    """Precio de stop con sentido, o 0.0 si falta o es corrupto."""
+    try:
+        price = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(price) or price <= 0.0:
+        return 0.0
+    return price
+
+
+def sl_exchange_order_id(trade: dict[str, Any]) -> str | None:
+    """Id de la orden de stop en el exchange, saneado para el snapshot (S3)."""
+    return _normalized_order_id(trade.get("sl_exchange_order_id"))
+
+
+def sl_protection_source(trade: dict[str, Any]) -> str:
+    """Donde vive el stop del trade: EXCHANGE, PROCESS, UNVERIFIED o NONE (S3).
+
+    El id solo no alcanza: la ejecucion SHADOW/PAPER falsifica
+    `sl_exchange_order_id` como `shadow-sl-<hex>`, asi que el modo manda y el id
+    solo confirma. Un trade sin stop usable no expone ninguna proteccion.
+
+    PROCESS y UNVERIFIED no son lo mismo y no deben mezclarse: PROCESS es una
+    simulacion (SHADOW/PAPER), donde el chequeo en proceso es lo esperado;
+    UNVERIFIED es un modo real con stop local pero sin orden confirmada en el
+    exchange, o sea un incidente. Solo EXCHANGE sobrevive a que el proceso se
+    apague.
+    """
+    exchange_id = sl_exchange_order_id(trade)
+    client_id = _normalized_order_id(trade.get("sl_client_order_id"))
+    has_stop = bool(
+        exchange_id
+        or client_id
+        or _usable_stop_price(trade.get("sl"))
+        or _usable_stop_price(trade.get("hard_sl_price"))
+    )
+    if not has_stop:
+        return SL_PROTECTION_NONE
+    simulated = bool(
+        trade.get("is_shadow", False)
+        or Config.PAPER_MODE
+        or str(exchange_id or "").startswith(SHADOW_SL_ID_PREFIX)
+        or str(client_id or "").startswith(SHADOW_SL_ID_PREFIX)
+    )
+    if simulated:
+        return SL_PROTECTION_PROCESS
+    if exchange_id:
+        return SL_PROTECTION_EXCHANGE
+    return SL_PROTECTION_UNVERIFIED
+
+
+def exit_recovery_gap_threshold_minutes(configured: Any) -> float:
+    """Umbral saneado para distinguir un hueco de un tick normal (S6/T7).
+
+    Un umbral no numerico, no finito o <= 0 convertiria todo tick normal en un
+    hueco: el offset creceria sin control y time-decay/flat-vol quedarian
+    desactivados para siempre. En ese caso se usa el default documentado de la
+    configuracion (30 min, el mismo de `EXIT_RECOVERY_GAP_MINUTES`).
+    """
+    try:
+        threshold = float(configured)
+    except (TypeError, ValueError):
+        return EXIT_RECOVERY_GAP_FALLBACK_MINUTES
+    if not math.isfinite(threshold) or threshold <= 0.0:
+        return EXIT_RECOVERY_GAP_FALLBACK_MINUTES
+    return threshold
 
 
 def _calculate_pnl_and_metrics(

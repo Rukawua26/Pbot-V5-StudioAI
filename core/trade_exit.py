@@ -17,6 +17,8 @@ from core.trade_helpers import (
     _module_available,
     _order_looks_filled,
     _release_simulated_margin,
+    exit_recovery_gap_minutes,
+    exit_recovery_gap_threshold_minutes,
 )
 from core.trade_helpers import (
     _exchange_position_is_flat as _helper_exchange_position_is_flat,
@@ -100,6 +102,16 @@ def _exchange_position_is_flat(bot, symbol: str, side: str | None = None) -> boo
     if side is None:
         return _helper_exchange_position_is_flat(bot, symbol)
     return _helper_exchange_position_is_flat(bot, symbol, side)
+
+
+def _trade_datetime(value):
+    """Datetime UTC de un campo del trade, o None si no es interpretable."""
+    if value is None or value == "":
+        return None
+    try:
+        return parse_datetime_utc(value)
+    except Exception:
+        return None
 
 
 def close_trade(
@@ -354,36 +366,30 @@ def close_trade(
             is_adopted=trade.get("adopted_orphan", False),
         )
 
-        if trade.get("is_shadow", False):
-            now_dt = utc_now()
-            open_time_val = trade.get("open_time")
-            open_time_dt = (
-                parse_datetime_utc(open_time_val)
-                if isinstance(open_time_val, str)
-                else open_time_val
-            )
+        now_dt = utc_now()
+        open_time_dt = _trade_datetime(trade.get("open_time"))
+        last_check_dt = _trade_datetime(trade.get("last_guardian_check"))
 
-            last_check_val = trade.get("last_guardian_check")
-            last_check_dt = (
-                parse_datetime_utc(last_check_val)
-                if isinstance(last_check_val, str)
-                else last_check_val
-            )
+        open_age_min = (
+            (now_dt - open_time_dt).total_seconds() / 60.0 if open_time_dt else 0.0
+        )
 
-            open_age_min = (
-                (now_dt - open_time_dt).total_seconds() / 60.0 if open_time_dt else 0
-            )
+        stale_check = True
+        if last_check_dt:
+            stale_check_min = (now_dt - last_check_dt).total_seconds() / 60.0
+            if stale_check_min <= exit_recovery_gap_threshold_minutes(
+                Config.EXIT_RECOVERY_GAP_MINUTES
+            ):
+                stale_check = False
 
-            stale_check = True
-            if last_check_dt:
-                stale_check_min = (now_dt - last_check_dt).total_seconds() / 60.0
-                if stale_check_min <= 30.0:
-                    stale_check = False
-
-            if open_age_min > 720.0 and stale_check:
-                pm_data["is_dirty"] = 1
-                if pm_data.get("exit_reason", "UNKNOWN") in ("HARD_SL", "UNKNOWN"):
-                    pm_data["exit_reason"] = "RECOVERY_GAP"
+        # S2/S5: el contexto de recuperacion se marca en PAPER/SHADOW/REAL, no solo
+        # en shadow. S4: solo se renombra cuando la causa real no esta identificada.
+        if exit_recovery_gap_minutes(trade) > 0.0 or (
+            open_age_min > 720.0 and stale_check
+        ):
+            pm_data["is_dirty"] = 1
+            if pm_data.get("exit_reason", "UNKNOWN") in ("HARD_SL", "UNKNOWN"):
+                pm_data["exit_reason"] = "RECOVERY_GAP"
         emit_shadow_trade_closed(
             trade,
             reason,

@@ -12,7 +12,12 @@ from core.execution_telemetry import append_execution_event
 from core.kanban_sync import async_actualizar_pnl, async_mover_tarjeta
 from core.runtime_metrics import append_runtime_metric
 from core.time_utils import monotonic_now, parse_datetime_utc, utc_now
-from core.trade_helpers import _calculate_trade_pnl, exit_pnl_policy
+from core.trade_helpers import (
+    _calculate_trade_pnl,
+    exit_clock_offset_minutes,
+    exit_pnl_policy,
+    exit_recovery_gap_threshold_minutes,
+)
 from core.trade_state import TradeStatus
 from core.execution_service import _exit_client_order_id
 from tools.strategy import Strategy
@@ -36,6 +41,58 @@ def _prioritize_symbols(snapshot: dict) -> list:
     real_syms = [s for s in snapshot.keys() if not snapshot[s].get("is_shadow")]
     shadow_syms = [s for s in snapshot.keys() if snapshot[s].get("is_shadow")]
     return real_syms + shadow_syms
+
+
+def _parse_observed_timestamp(value):
+    """Fecha UTC de una marca de observacion, o None si no es interpretable."""
+    if value is None or value == "":
+        return None
+    try:
+        return parse_datetime_utc(value)
+    except Exception:
+        return None
+
+
+def _observe_trade_clock(bot, symbol: str, trade: dict, now_dt=None) -> bool:
+    """Marca el trade como observado y acumula el hueco de monitoreo (S1/S6/S7).
+
+    Usa `last_guardian_check` como ultima observacion conocida (o `open_time` si
+    nunca hubo una) y suma al unico escalar `clock_offset_minutes` los minutos en
+    que el bot no estaba mirando el trade. Devuelve True cuando detecta un hueco
+    y persiste el estado para que el cierre pueda etiquetarlo (S2).
+    """
+    now_dt = now_dt or utc_now()
+    trade_key = str(trade.get("trade_key") or symbol)
+    baseline = _parse_observed_timestamp(trade.get("last_guardian_check"))
+    if baseline is None:
+        baseline = _parse_observed_timestamp(trade.get("open_time"))
+
+    gap_minutes = 0.0
+    if baseline is not None:
+        elapsed_minutes = (now_dt - baseline).total_seconds() / 60.0
+        # S6/T7: el umbral se sanea en el punto de comparacion para que un valor
+        # no positivo o no numerico no convierta cada tick normal en un hueco.
+        gap_threshold = exit_recovery_gap_threshold_minutes(
+            Config.EXIT_RECOVERY_GAP_MINUTES
+        )
+        if elapsed_minutes > gap_threshold:
+            gap_minutes = elapsed_minutes
+
+    trade["last_guardian_check"] = now_dt.isoformat()
+    if gap_minutes <= 0.0:
+        return False
+
+    trade["clock_offset_minutes"] = exit_clock_offset_minutes(trade) + gap_minutes
+    trade["recovery_gap_minutes"] = gap_minutes
+    trade["recovery_gap_at"] = now_dt.isoformat()
+    trade["recovery_gap_count"] = int(trade.get("recovery_gap_count") or 0) + 1
+    bot.log(
+        f"⏱️ RECOVERY_GAP {symbol}: {gap_minutes:.1f}m sin observacion | "
+        f"offset_acumulado={trade['clock_offset_minutes']:.1f}m"
+    )
+    with bot.db_lock:
+        bot.brain.save_active_trade_state(trade_key, trade)
+    return True
 
 
 def _sl_tightened(side: str, previous_sl: float, new_sl: float) -> bool:
@@ -442,6 +499,10 @@ def run_guardian_loop(bot):
                         )
                         continue
 
+                    # S1/S6: reloj de observacion. Un hueco de apagado suma minutos no
+                    # observados al trade; un tick normal no acumula nada.
+                    _observe_trade_clock(bot, s, t)
+
                     # Armamos el bailout de confianza solo cuando ya existe una lectura válida.
                     # Antes de eso usamos la confianza de entrada como baseline para no abortar con un fallback ficticio.
                     ot = t.get("open_time")
@@ -775,7 +836,11 @@ def run_guardian_loop(bot):
                     # Time Limit
                     # Time limit controlado por Config
                     # [SMART TIME LIMIT v118] No cerrar si va ganando (PnL > 0)
-                    duration_mins = (utc_now() - ot).total_seconds() / 60
+                    # S1/S3: la duracion se mide en tiempo observado; el apagado no
+                    # cuenta. Sin offset es identicamente el reloj de pared.
+                    duration_mins = (
+                        utc_now() - ot
+                    ).total_seconds() / 60 - exit_clock_offset_minutes(t)
                     if duration_mins >= Config.MAX_TRADE_DURATION_MINUTES:
                         if (
                             t["pnl"] <= 0

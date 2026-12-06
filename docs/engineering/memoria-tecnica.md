@@ -37,6 +37,51 @@ Fuente versionada para cambios criticos, decisiones de diseno, invariantes y reg
 
 ## Cambios Criticos Registrados
 
+### 2026-12-06 - PC no 24/7: las salidas miden tiempo observado
+
+Hallazgo (`odd/tasks/exit-clock-observed-time.md`): el bot corre en una PC que se prende
+a la manana y se apaga de noche, pero las salidas por tiempo median reloj de pared desde
+`open_time`. Una posicion restaurada tras un apagado ya superaba los umbrales y salia
+forzada en el primer tick del guardian. Tres vias afectadas: `TIME_DECAY_ESCAPE_VELOCITY`
+(`EXIT_TIME_DECAY_BARS=4`), `TIME_DECAY_FLAT_VOLATILITY` (`EXIT_FLAT_TIME_DECAY_BARS=3`) y
+el Time Limit (`MAX_TRADE_DURATION_MINUTES=60`).
+
+Cambios:
+
+- `core/risk/exit_engine_v1.py:_bars_elapsed` acepta minutos no observados y los resta; con
+offset 0 la expresion es identicamente el reloj de pared. Los tres consumidores pasan el
+mismo escalar.
+- `core/bot_guardian.py:_observe_trade_clock` detecta el hueco contra `last_guardian_check`
+y `EXIT_RECOVERY_GAP_MINUTES` (default 30, en `core/config/manager.py`), y acumula un unico
+escalar `clock_offset_minutes` por trade. Un tick normal no acumula; `open_time` nunca se
+reescribe.
+- `core/trade_helpers.py`: `exit_clock_offset_minutes`, `exit_recovery_gap_minutes` y
+`exit_recovery_gap_threshold_minutes` (sanea umbral no numerico, no finito o <= 0 al
+default, porque ese valor convertiria cada tick en hueco y desactivaria el decaimiento).
+- `core/trade_exit.py`: el bloque de recuperacion deja de estar dentro de
+`if trade.get("is_shadow")`, asi que REAL tambien marca `is_dirty`. El relabel a
+`RECOVERY_GAP` se limita a HARD_SL/UNKNOWN: una salida legitima conserva su causa.
+
+Reglas preventivas:
+
+- Un apagado no es tiempo monitoreado. Ninguna salida por tiempo puede medir reloj de pared
+sin descontar el tiempo no observado.
+- `last_guardian_check` se leia en `core/trade_exit.py` y no se escribia en ningun sitio del
+repo: era un campo muerto, asi que el umbral de recuperacion nunca podia evaluarse bien.
+Ahora tiene writer real.
+- El fallback de 30 min esta duplicado en `core/trade_helpers.py` y `core/config/manager.py`:
+si cambia el default hay que tocar ambos. Hay un test que lo vigila.
+- El offset solo puede alargar la vida de la posicion, nunca acortarla; un baseline ausente o
+corrupto se resuelve contra `open_time` (cierre mas tarde, no antes). No puede provocar un
+cierre temprano ni un etiquetado incorrecto de una salida legitima.
+
+Validacion: test-first. T1-T4 por writer; T6/T7 (Time Limit y guarda de umbral) despues de
+que la verificacion independiente detectara que el sintoma persistia por la via del Time
+Limit. Verificacion independiente en dos rondas, PASS: paridad S3 con 3432 casos y 0
+diferencias; 495 + 144 + 108 casos de la segunda ronda sin diferencias; revertir el cambio
+rompe 17 de 33 y 9+4 de 10 tests. Ruff, formato y `check_no_silent_pass.py` OK. Suite
+completa pendiente (no se corrio para no competir con un backtest en curso).
+
 ### 2026-11-20 - REAL: un stop solo cuenta como Hard SL si su trigger cubre el SL
 
 Hallazgo (`odd/tasks/real-stop-risk-hardening.md`, S1/T1): la validacion de stops

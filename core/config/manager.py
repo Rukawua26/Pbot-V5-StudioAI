@@ -260,6 +260,8 @@ class Config(OperationalConfig, StrategyConfig):
     EXIT_BREAKEVEN_LOCK_PCT = _env_float("EXIT_BREAKEVEN_LOCK_PCT", 0.1)
     EXIT_FLAT_TIME_DECAY_BARS = _env_int("EXIT_FLAT_TIME_DECAY_BARS", 3)
     EXIT_FLAT_TIME_DECAY_ATR_MULT = _env_float("EXIT_FLAT_TIME_DECAY_ATR_MULT", 0.5)
+    # Hueco de monitoreo (bot apagado) que se descuenta del reloj de salidas.
+    EXIT_RECOVERY_GAP_MINUTES = _env_float("EXIT_RECOVERY_GAP_MINUTES", 30.0)
 
     # --- Global Market Provider (CoinGecko/CoinCap satélite read-only) ---
     GLOBAL_MARKET_PROVIDER_ENABLED = _env_bool("GLOBAL_MARKET_PROVIDER_ENABLED", False)

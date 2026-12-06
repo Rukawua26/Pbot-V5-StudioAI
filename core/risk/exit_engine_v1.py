@@ -5,7 +5,7 @@ from typing import Any
 
 from config import Config
 from core.time_utils import parse_datetime_utc, utc_now
-from core.trade_helpers import exit_pnl_policy
+from core.trade_helpers import exit_clock_offset_minutes, exit_pnl_policy
 
 
 class ExitEngineV1:
@@ -45,17 +45,37 @@ class ExitEngineV1:
         self.flat_time_decay_bars = int(flat_time_decay_bars)
         self.flat_time_decay_atr_mult = float(flat_time_decay_atr_mult)
 
-    def _bars_elapsed(self, open_time: Any, timeframe_minutes: int = 60) -> int:
+    def _bars_elapsed(
+        self,
+        open_time: Any,
+        timeframe_minutes: int = 60,
+        observed_offset_minutes: float = 0.0,
+    ) -> int:
+        """Barras de tiempo observado: el tiempo con el bot apagado no cuenta (S1).
+
+        Con `observed_offset_minutes=0.0` el calculo es identicamente el reloj de
+        pared de siempre (S3).
+        """
         try:
             open_time = parse_datetime_utc(open_time)
         except Exception:
             return 0
         mins = max(0.0, (utc_now() - open_time).total_seconds() / 60.0)
+        try:
+            offset = float(observed_offset_minutes or 0.0)
+        except (TypeError, ValueError):
+            offset = 0.0
+        if offset > 0.0:
+            mins = max(0.0, mins - offset)
         return int(mins // max(1, timeframe_minutes))
 
     def check_time_decay_exit(self, trade: dict[str, Any]) -> dict[str, Any] | None:
         pnl_pct = float(trade.get("pnl", 0.0))
-        bars = self._bars_elapsed(trade.get("open_time"), timeframe_minutes=60)
+        bars = self._bars_elapsed(
+            trade.get("open_time"),
+            timeframe_minutes=60,
+            observed_offset_minutes=exit_clock_offset_minutes(trade),
+        )
 
         # Defense-in-depth: no cerrar por time decay si el PnL ya super\u00f3 el Hard SL.
         # El Hard SL absoluto debe disparar primero desde el guardian.
@@ -226,7 +246,11 @@ class ExitEngineV1:
         if pnl_pct <= hard_sl_percent:
             return None
 
-        bars = self._bars_elapsed(trade.get("open_time"), timeframe_minutes=60)
+        bars = self._bars_elapsed(
+            trade.get("open_time"),
+            timeframe_minutes=60,
+            observed_offset_minutes=exit_clock_offset_minutes(trade),
+        )
         if bars < self.flat_time_decay_bars:
             return None
 
