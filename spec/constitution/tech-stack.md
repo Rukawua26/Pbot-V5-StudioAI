@@ -61,7 +61,7 @@ dashboard/run.sh
 ./.venv/bin/python -m compileall -q main.py core
 ./.venv/bin/ruff check core/ tests/
 ./.venv/bin/ruff format --check core/ tests/
-MYPYPATH=. ./.venv/bin/mypy --explicit-package-bases core/config/ core/types.py core/bot_facade.py core/execution_adapters.py
+MYPYPATH=. ./.venv/bin/mypy --explicit-package-bases core/
 PYTHON_BIN=./.venv/bin/python bash scripts/smoke_modular_imports.sh
 ./.venv/bin/python tools/check_no_silent_pass.py
 SNIPER_DISABLE_FILE_TELEMETRY=1 ./.venv/bin/python tools/regression_contracts.py

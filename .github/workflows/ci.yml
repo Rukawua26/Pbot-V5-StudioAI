@@ -61,9 +61,9 @@ jobs:
         run: |
           ruff format --check core/ tests/
 
-      - name: Type check config surface
+      - name: Type check core
         run: |
-          MYPYPATH=. mypy --explicit-package-bases core/config/ core/types.py core/bot_facade.py core/execution_adapters.py
+          MYPYPATH=. mypy --explicit-package-bases core/
 
       - name: Secrets scan
         uses: trufflesecurity/trufflehog@v3.90.6

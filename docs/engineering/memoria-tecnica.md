@@ -37,6 +37,39 @@ Fuente versionada para cambios criticos, decisiones de diseno, invariantes y reg
 
 ## Cambios Criticos Registrados
 
+### 2026-12-07 - Gate mypy sobre todo `core/`
+
+Que cambia:
+
+- El gate de tipos deja de cubrir solo `core/config/`, `core/types.py`, `core/bot_facade.py` y
+  `core/execution_adapters.py`: ahora es `MYPYPATH=. mypy --explicit-package-bases core/`
+  (`.github/workflows/ci.yml`, `AGENTS.md`).
+- Ampliar el gate destapo 8 errores, todos en `core/strategy/regime_adaptive.py` (estrategia ya
+  descartada, pero compilada y alcanzable): `RAFeatures.mtf/mr` anotados como `object`,
+  `RAParams.mtf/mr` anotados `| None` aunque `__post_init__` los normaliza siempre, y un `sig`
+  reutilizado para `MTFSignal` y `MRSignal`. Se corrigieron con anotaciones reales
+  (`MTFFeatures`, `MRFeatures`, `field(default_factory=...)`) y nombres distintos por motor; sin
+  `cast` ni `type: ignore`.
+- Ninguno era un bug de runtime: `RAParams` normaliza `None` en toda ruta de construccion
+  (incluido `dataclasses.replace`), asi que `p.mtf`/`p.mr` nunca eran `None` al ejecutar. Un
+  guard `assert` no habria cambiado nada.
+
+Reglas preventivas:
+
+- No revertir el gate a la lista de cuatro rutas; si un modulo nuevo no pasa `mypy`, se corrige
+  la anotacion en el origen, no se excluye el path.
+- No silenciar errores de tipos en `core/` con `cast` o `type: ignore` si una anotacion correcta
+  en el origen lo resuelve.
+- Un `| None` que `__post_init__` elimina en todas las rutas debe anotarse sin `None` y conservar
+  la normalizacion solo para llamadores legacy.
+
+Validacion registrada:
+
+- `MYPYPATH=. ./.venv/bin/mypy --explicit-package-bases core/`: 0 errores en 139 fuentes (rc 0).
+- `tests.test_regime_adaptive` 12 tests OK; `+ test_mtf_backtest + test_mean_reversion + test_mtf_pullback` 52 tests OK.
+- `ruff check core/ tests/ tools/`, `ruff format --check core/ tests/` y `tools/check_no_silent_pass.py` OK.
+- Comparacion diferencial base vs cambio sobre 5 fixtures (17.280 barras 1M cada una): senales identicas.
+
 ### 2026-12-07 - REAL: la adopcion externa acota su stop al presupuesto de riesgo
 
 Hallazgo (`odd/tasks/real-stop-risk-hardening.md`, T2/S2/S3): cuando el bot detectaba una

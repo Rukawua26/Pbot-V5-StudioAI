@@ -3,6 +3,8 @@ from dataclasses import replace
 
 import numpy as np
 
+from core.strategy.mean_reversion import MRParams
+from core.strategy.mtf_pullback import MTFParams
 from core.strategy.regime_adaptive import (
     RAParams,
     REGIME_NEUTRAL,
@@ -60,6 +62,16 @@ class RegimeAdaptiveTests(unittest.TestCase):
         p = replace(RAParams(), adx_trending=100.0)  # never trending
         f = build_features(*frames(candles(drift=0.0003)), p)
         self.assertFalse((f.regime == 1).any())
+
+    def test_params_never_expose_none_engines(self):
+        """The construction invariant: ``mtf``/``mr`` are always concrete."""
+        p = RAParams()
+        self.assertIsInstance(p.mtf, MTFParams)
+        self.assertIsInstance(p.mr, MRParams)
+        # Explicit None keeps working at runtime (legacy callers pass it).
+        legacy = RAParams(mtf=None, mr=None)
+        self.assertIsInstance(legacy.mtf, MTFParams)
+        self.assertIsInstance(legacy.mr, MRParams)
 
 
 if __name__ == "__main__":

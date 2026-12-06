@@ -202,7 +202,7 @@ La suite completa de pruebas en CI/CD valida la estabilidad del runtime antes de
 
 # Calidad de código y tipo
 ./.venv/bin/ruff check core/ tests/ tools/
-MYPYPATH=. ./.venv/bin/mypy --explicit-package-bases core/config/ core/types.py core/bot_facade.py core/execution_adapters.py
+MYPYPATH=. ./.venv/bin/mypy --explicit-package-bases core/
 
 # Gates de seguridad y contratos
 PYTHON_BIN=./.venv/bin/python bash scripts/smoke_modular_imports.sh

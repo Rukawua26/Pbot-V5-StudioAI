@@ -6,17 +6,19 @@ Pure and causal. Callers pass CLOSED candles only. Regime is detected on 1H
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 import pandas as pd
 
 from core.strategy.mean_reversion import (
+    MRFeatures,
     MRParams,
     build_features as build_mr,
     signal_at as mr_signal,
 )
 from core.strategy.mtf_pullback import (
+    MTFFeatures,
     MTFParams,
     build_features as build_mtf,
     signal_at as mtf_signal,
@@ -36,12 +38,17 @@ class RAParams:
     slope_lookback_1h: int = 6
     slope_trending_pct: float = 0.3
     slope_ranging_pct: float = 0.3
-    mtf: MTFParams | None = None
-    mr: MRParams | None = None
+    # Never None: ``__post_init__`` normalises on every construction path, so the
+    # annotations expose the real invariant instead of ``MTFParams | None``.
+    mtf: MTFParams = field(default_factory=MTFParams)
+    mr: MRParams = field(default_factory=MRParams)
 
     def __post_init__(self):
-        object.__setattr__(self, "mtf", self.mtf or MTFParams())
-        object.__setattr__(self, "mr", self.mr or MRParams())
+        # Explicit ``None`` keeps working at runtime (legacy callers pass it).
+        if self.mtf is None:
+            object.__setattr__(self, "mtf", MTFParams())
+        if self.mr is None:
+            object.__setattr__(self, "mr", MRParams())
 
 
 @dataclass
@@ -59,8 +66,8 @@ class RASignal:
 @dataclass
 class RAFeatures:
     regime: np.ndarray  # +1 trending, -1 ranging, 0 neutral
-    mtf: object  # MTFFeatures
-    mr: object  # MRFeatures
+    mtf: MTFFeatures
+    mr: MRFeatures
 
     @property
     def close_time_ns(self) -> np.ndarray:
@@ -124,35 +131,35 @@ def signal_at(
     p = params or RAParams()
     r = int(feat.regime[i])
     if r == 1:
-        sig = mtf_signal(feat.mtf, i, p.mtf, symbol)
-        if sig.side in {"BUY", "SELL"}:
-            d = 1.0 if sig.side == "BUY" else -1.0
-            target = sig.entry_ref + d * p.mtf.take_profit_r * abs(
-                sig.entry_ref - sig.stop
+        tsig = mtf_signal(feat.mtf, i, p.mtf, symbol)
+        if tsig.side in {"BUY", "SELL"}:
+            d = 1.0 if tsig.side == "BUY" else -1.0
+            target = tsig.entry_ref + d * p.mtf.take_profit_r * abs(
+                tsig.entry_ref - tsig.stop
             )
             return RASignal(
-                sig.side,
-                "RA_TREND_" + sig.reason,
+                tsig.side,
+                "RA_TREND_" + tsig.reason,
                 REGIME_TRENDING,
-                sig.entry_ref,
-                sig.stop,
+                tsig.entry_ref,
+                tsig.stop,
                 target,
-                ("T",) + tuple(sig.setup_id or ()),
+                ("T",) + tuple(tsig.setup_id or ()),
                 p.mtf.max_hold_minutes,
             )
-        return RASignal("WAIT", "RA_TREND_" + sig.reason, REGIME_TRENDING)
+        return RASignal("WAIT", "RA_TREND_" + tsig.reason, REGIME_TRENDING)
     if r == -1:
-        sig = mr_signal(feat.mr, i, p.mr, symbol)
-        if sig.side in {"BUY", "SELL"}:
+        rsig = mr_signal(feat.mr, i, p.mr, symbol)
+        if rsig.side in {"BUY", "SELL"}:
             return RASignal(
-                sig.side,
-                "RA_RANGE_" + sig.reason,
+                rsig.side,
+                "RA_RANGE_" + rsig.reason,
                 REGIME_RANGING,
-                sig.entry_ref,
-                sig.stop,
-                sig.target,
-                ("R",) + tuple(sig.setup_id or ()),
+                rsig.entry_ref,
+                rsig.stop,
+                rsig.target,
+                ("R",) + tuple(rsig.setup_id or ()),
                 p.mr.max_hold_minutes,
             )
-        return RASignal("WAIT", "RA_RANGE_" + sig.reason, REGIME_RANGING)
+        return RASignal("WAIT", "RA_RANGE_" + rsig.reason, REGIME_RANGING)
     return RASignal("WAIT", "RA_NEUTRAL_REGIME", REGIME_NEUTRAL)
