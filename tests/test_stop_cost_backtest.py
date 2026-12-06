@@ -14,6 +14,17 @@ from core.strategy.triple_tf.pipeline import TTFDecision
 from tools import hypothesis_backtest as hb
 from tools import stop_cost_backtest as sc
 from tools import ttf_backtest as ttf
+from tools.stop_cost_backtest import backtest_symbol as run_stop_symbol
+
+
+def parallel_fixture_symbol(symbol, frame, variants=None):
+    """Picklable worker fixture: only replace signal discovery, not simulation."""
+    distance = 1.0 + hb.SYMBOLS.index(symbol) * 0.3
+    decision = TTFDecision(
+        side="BUY", entry_price=100, suggested_sl=100 - distance, setup_key=(symbol,)
+    )
+    with mock.patch.object(ttf, "evaluate_ttf_signal", return_value=decision):
+        return run_stop_symbol(symbol, frame, variants)
 
 
 def candles():
@@ -156,6 +167,87 @@ class StopExecutionTest(unittest.TestCase):
 
         with mock.patch("builtins.__import__", side_effect=guarded):
             simulate()
+
+
+class ParallelExecutionTest(unittest.TestCase):
+    def test_workers_preserve_legacy_trades_summary_and_json(self):
+        symbols = list(hb.SYMBOLS[:3])
+
+        def load(symbols, split):
+            result = {}
+            for i, symbol in enumerate(symbols):
+                frame = candles()
+                frame["time"] += pd.Timestamp(
+                    hb.SPLITS[split][0], tz="UTC"
+                ) - pd.Timestamp(hb.SPLITS["validate"][0], tz="UTC")
+                frame.loc[3001, ["high", "low"]] = [101 + i, 99 - i]
+                result[symbol] = frame
+            return result
+
+        datasets = load(symbols, "validate")
+        legacy = {v: [] for v in sc.VARIANTS}
+        for symbol in symbols:
+            current = parallel_fixture_symbol(symbol, datasets[symbol])
+            for variant in legacy:
+                self.assertTrue(current[variant])
+                legacy[variant].extend(hb.select_split(current[variant], "validate"))
+        with (
+            mock.patch.object(hb, "load_split", side_effect=load),
+            mock.patch.object(sc, "backtest_symbol", new=parallel_fixture_symbol),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(sc._run(symbols, "validate"), (legacy, symbols))
+            for workers in (1, 3):
+                self.assertEqual(
+                    sc._run(symbols, "validate", workers=workers), (legacy, symbols)
+                )
+            outputs, errors = [], []
+            for options in ([], ["--workers", "1"], ["--workers", "3"]):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = sc.main(
+                        [
+                            "--split",
+                            "validate",
+                            "--json",
+                            "--symbols",
+                            *reversed(symbols),
+                            *options,
+                        ]
+                    )
+                self.assertEqual(code, 0)
+                outputs.append(out.getvalue())
+                errors.append(err.getvalue())
+        self.assertEqual(outputs, [outputs[0]] * 3)
+        self.assertEqual(errors, [errors[0]] * 3)
+        report = json.loads(outputs[0])
+        expected = sc.build_report(legacy, None, "validate", symbols)
+        # Explore's sign evidence is checked through the identical full CLI JSON.
+        for variant, row in report["variants"].items():
+            self.assertEqual(row["trades"], expected["variants"][variant]["trades"])
+        self.assertEqual(report["loaded_symbols"], symbols)
+
+    def test_workers_help_and_nonpositive_rejected_before_loading(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as raised:
+            sc.main(["--help"])
+        self.assertEqual(raised.exception.code, 0)
+        self.assertIn("--workers", out.getvalue())
+        self.assertIn("default: 1", out.getvalue())
+        self.assertIn("at most 4", out.getvalue())
+        for value in ("0", "-1", "invalid"):
+            out, err = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.object(hb, "load_split") as load,
+                contextlib.redirect_stdout(out),
+                contextlib.redirect_stderr(err),
+                self.assertRaises(SystemExit) as raised,
+            ):
+                sc.main(["--workers", value])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertEqual(out.getvalue(), "")
+            self.assertIn("argument --workers:", err.getvalue())
+            load.assert_not_called()
 
 
 class ReportSafetyTest(unittest.TestCase):

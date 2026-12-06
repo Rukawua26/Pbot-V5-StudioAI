@@ -3,6 +3,7 @@
 
 Usage: python -m tools.stop_cost_backtest --split explore [--json]
        python -m tools.stop_cost_backtest --split validate [--json]
+       Add --workers N for per-symbol processes (default 1; at most 4 recommended).
 
 Reads only complete cached months, never downloads or writes state. All eight
 symbols are required for verdicts. Holdout requires --confirm-holdout, a Validate
@@ -36,7 +37,10 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
+from multiprocessing import get_context
 from types import FunctionType, SimpleNamespace
 
 import numpy as np
@@ -241,17 +245,35 @@ def build_report(books: dict, explore: dict | None, split: str, symbols) -> dict
     }
 
 
-def _run(symbols, split, variants=None):
+def _run(symbols, split, variants=None, workers=1):
     datasets = hb.load_split(symbols, split)
     loaded = [symbol for symbol in symbols if symbol in datasets]
     books = {variant: [] for variant in (VARIANTS if variants is None else variants)}
-    for symbol in symbols:
-        if symbol not in datasets:
-            continue
-        print(f"{split}: {symbol}", file=sys.stderr)
-        current = backtest_symbol(symbol, datasets.pop(symbol), variants)
-        for variant in books:
-            books[variant].extend(hb.select_split(current[variant], split))
+    context = (
+        ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn"))
+        if workers > 1
+        else nullcontext()
+    )
+    with context as pool:
+        pending = (
+            {
+                symbol: pool.submit(
+                    backtest_symbol, symbol, datasets.pop(symbol), variants
+                )
+                for symbol in loaded
+            }
+            if pool is not None
+            else {}
+        )
+        for symbol in loaded:
+            print(f"{split}: {symbol}", file=sys.stderr)
+            current = (
+                backtest_symbol(symbol, datasets.pop(symbol), variants)
+                if pool is None
+                else pending.pop(symbol).result()
+            )
+            for variant in books:
+                books[variant].extend(hb.select_split(current[variant], split))
     return books, loaded
 
 
@@ -280,6 +302,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Explicit single-use holdout decision, Validate survivors only",
     )
+    parser.add_argument(
+        "--workers",
+        type=hb.positive_workers,
+        default=1,
+        help="Per-symbol processes (default: 1, sequential); recommend at most 4 with ~3 GB free RAM",
+    )
     args = parser.parse_args(argv)
     if args.split == "holdout":
         # Reuse the existing refusal guards before any data access.
@@ -291,12 +319,12 @@ def main(argv: list[str] | None = None) -> int:
             )
     symbols = [s for s in hb.SYMBOLS if s in args.symbols]
     try:
-        explore, explore_symbols = _run(symbols, "explore")
+        explore, explore_symbols = _run(symbols, "explore", workers=args.workers)
         explore_report = build_report(explore, None, "explore", explore_symbols)
         if args.split == "explore":
             report = explore_report
         else:
-            current, loaded = _run(symbols, "validate")
+            current, loaded = _run(symbols, "validate", workers=args.workers)
             # Both splits must have the full inputs; absent events are allowed.
             validated_symbols = [s for s in loaded if s in explore_symbols]
             report = build_report(current, explore, "validate", validated_symbols)
@@ -313,7 +341,7 @@ def main(argv: list[str] | None = None) -> int:
                 "WARNING: Holdout is single-use; run exactly once, only by explicit decision.",
                 file=sys.stderr,
             )
-            current, loaded = _run(symbols, "holdout", eligible)
+            current, loaded = _run(symbols, "holdout", eligible, args.workers)
             report = build_report(current, explore, "holdout", loaded)
     except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)

@@ -298,6 +298,90 @@ class HypothesisExecutionTest(unittest.TestCase):
                 )
 
 
+class ParallelExecutionTest(unittest.TestCase):
+    def test_workers_preserve_legacy_trades_summary_and_json(self):
+        # Unequal event counts exercise the shared coin stream across symbols.
+        datasets = {}
+        for i, symbol in enumerate(hb.SYMBOLS[:3]):
+            rng = np.random.default_rng(i + 7)
+            close = 100 * np.exp(np.cumsum(rng.normal(0, 0.002, 1440 + i * 60)))
+            open_ = np.r_[100.0, close[:-1]]
+            datasets[symbol] = pd.DataFrame(
+                {
+                    "time": pd.date_range(
+                        "2025-05-01", periods=len(close), freq="1min", tz="UTC"
+                    ),
+                    "open": open_,
+                    "high": np.maximum(open_, close) * 1.001,
+                    "low": np.minimum(open_, close) * 0.999,
+                    "close": close,
+                    "volume": 1.0,
+                }
+            )
+        legacy = {}
+        for hypothesis in ("H1", "H2"):
+            rng = np.random.default_rng(hb.SEED)
+            actual, baseline = [], []
+            for symbol, frame in datasets.items():
+                a, b = hb.backtest_symbol(symbol, frame, hypothesis, rng)
+                self.assertTrue(a, (symbol, hypothesis))
+                actual.extend(a)
+                baseline.extend(b)
+            legacy[hypothesis] = (
+                hb.select_split(actual, "explore"),
+                hb.select_split(baseline, "explore"),
+            )
+        # Deliberately scramble dataset insertion order.
+        datasets = dict(reversed(list(datasets.items())))
+        self.assertEqual(hb._run(datasets, "explore"), legacy)
+        for workers in (1, 3):
+            self.assertEqual(hb._run(datasets, "explore", workers=workers), legacy)
+        outputs = []
+        for options in ([], ["--workers", "1"], ["--workers", "3"]):
+            out, err = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.object(hb, "load_split", return_value=datasets) as load,
+                contextlib.redirect_stdout(out),
+                contextlib.redirect_stderr(err),
+            ):
+                code = hb.main(["--json", "--symbols", *reversed(datasets), *options])
+            self.assertEqual(code, 0)
+            self.assertEqual(err.getvalue(), "")
+            load.assert_called_once_with(list(hb.SYMBOLS[:3]), "explore")
+            outputs.append(out.getvalue())
+        self.assertEqual(outputs, [outputs[0]] * 3)
+        report = json.loads(outputs[0])
+        self.assertEqual(
+            report["hypotheses"],
+            {
+                h: hb.summarize_hypothesis(*rows, None, "explore")
+                for h, rows in legacy.items()
+            },
+        )
+
+    def test_workers_help_and_nonpositive_rejected_before_loading(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as raised:
+            hb.main(["--help"])
+        self.assertEqual(raised.exception.code, 0)
+        self.assertIn("--workers", out.getvalue())
+        self.assertIn("default: 1", out.getvalue())
+        self.assertIn("at most 4", out.getvalue())
+        for value in ("0", "-1", "invalid"):
+            out, err = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.object(hb, "load_split") as load,
+                contextlib.redirect_stdout(out),
+                contextlib.redirect_stderr(err),
+                self.assertRaises(SystemExit) as raised,
+            ):
+                hb.main(["--workers", value])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertEqual(out.getvalue(), "")
+            self.assertIn("argument --workers:", err.getvalue())
+            load.assert_not_called()
+
+
 class ReportAndSafetyTest(unittest.TestCase):
     def test_bootstrap_exact_seed_resamples_and_lower_tail(self):
         net = np.array([-1.0, 0.5, 2.0])
@@ -376,6 +460,74 @@ class ReportAndSafetyTest(unittest.TestCase):
             err.getvalue(), "error: holdout requires all eight registered symbols\n"
         )
         load.assert_not_called()
+
+    def test_holdout_requires_complete_loaded_universe_before_simulation(self):
+        warning = "WARNING: Holdout is single-use; run exactly once, only by explicit decision.\n"
+        symbols = list(hb.SYMBOLS)
+        prior = {h: ([], []) for h in ("H1", "H2")}
+        for workers in (1, 3):
+            for missing in (("BNBUSDT", "XRPUSDT"), ()):
+                with self.subTest(workers=workers, missing=missing):
+                    datasets = dict.fromkeys(s for s in symbols if s not in missing)
+                    out, err = io.StringIO(), io.StringIO()
+                    with (
+                        mock.patch.object(
+                            hb, "load_split", side_effect=[{}, {}, datasets]
+                        ) as load,
+                        mock.patch.object(hb, "_run", return_value=prior) as run,
+                        mock.patch.object(
+                            hb, "summarize_hypothesis", return_value={"verdict": "PASS"}
+                        ) as summarize,
+                        contextlib.redirect_stdout(out),
+                        contextlib.redirect_stderr(err),
+                    ):
+                        code = hb.main(
+                            [
+                                "--split",
+                                "holdout",
+                                "--confirm-holdout",
+                                "--json",
+                                "--workers",
+                                str(workers),
+                            ]
+                        )
+                    self.assertEqual(
+                        load.call_args_list,
+                        [mock.call(symbols, split) for split in hb.SPLITS],
+                    )
+                    self.assertEqual(
+                        run.call_args_list[:2],
+                        [
+                            mock.call({}, split, workers)
+                            for split in ("explore", "validate")
+                        ],
+                    )
+                    if missing:
+                        self.assertEqual(code, 2)
+                        self.assertEqual(out.getvalue(), "")
+                        self.assertEqual(
+                            err.getvalue(),
+                            warning
+                            + "error: Missing registered holdout symbols: BNBUSDT, XRPUSDT\n",
+                        )
+                        self.assertEqual(run.call_count, 2)
+                        self.assertEqual(summarize.call_count, 2)  # Eligibility only.
+                    else:
+                        self.assertEqual(code, 0)
+                        self.assertEqual(err.getvalue(), warning)
+                        run.assert_called_with(
+                            datasets, "holdout", workers, hypotheses=["H1", "H2"]
+                        )
+                        self.assertEqual(summarize.call_count, 4)
+                        self.assertEqual(
+                            json.loads(out.getvalue()),
+                            {
+                                "split": "holdout",
+                                "symbols": symbols,
+                                "seed": hb.SEED,
+                                "hypotheses": {h: {"verdict": "PASS"} for h in prior},
+                            },
+                        )
 
     def test_read_only_loader_rejects_missing_months_without_creating_files(self):
         with tempfile.TemporaryDirectory() as directory:

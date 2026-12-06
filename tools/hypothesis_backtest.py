@@ -3,6 +3,7 @@
 
 Usage: python -m tools.hypothesis_backtest --split explore [--json]
        python -m tools.hypothesis_backtest --split validate [--symbols BTCUSDT ...]
+       Add --workers N for per-symbol processes (default 1; at most 4 recommended).
 
 No downloads, runtime configuration, DB, exchange, reports or state files. Only
 existing complete monthly CSVs are read. Holdout requires --confirm-holdout,
@@ -44,6 +45,9 @@ import argparse
 import json
 import math
 import sys
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import nullcontext
+from multiprocessing import get_context
 from pathlib import Path
 
 import numpy as np
@@ -195,6 +199,11 @@ def backtest_symbol(
     rng: np.random.Generator | None = None,
 ) -> tuple[list[TTFTrade], list[TTFTrade]]:
     """One hypothesis position; paired counterfactual baseline trades may overlap."""
+    return _backtest_symbol(symbol, candles, hypothesis, rng)
+
+
+def _backtest_symbol(symbol, candles, hypothesis, rng=None, *, both_baselines=False):
+    """Workers compute both coin outcomes; only the parent consumes the legacy RNG."""
     if hypothesis not in {"H1", "H2"}:
         raise ValueError("hypothesis must be H1 or H2")
     source = normalize_candles(candles)
@@ -276,31 +285,32 @@ def backtest_symbol(
             times,
             prices,
         )
-        baseline_direction = 1 if rng.integers(0, 2) else -1
-        baseline_entry = open_ * (1 + baseline_direction * SLIPPAGE)
-        baseline_sl = baseline_entry - baseline_direction * risk
-        baseline_tp = baseline_entry + baseline_direction * reward
-        if baseline_direction == direction:
-            # Preserve absolute H2 levels (avoid cancellation round-off).
-            baseline_sl, baseline_tp = sl, tp
-        counterfactual, baseline_exit_idx = _trade(
-            symbol,
-            "BUY" if baseline_direction == 1 else "SELL",
-            signal_time,
-            signal_price,
-            idx,
-            last,
-            baseline_entry,
-            baseline_sl,
-            baseline_tp,
-            times,
-            prices,
-        )
+        directions = (1, -1) if both_baselines else (1 if rng.integers(0, 2) else -1,)
+        candidates = []
+        for baseline_direction in directions:
+            baseline_entry = open_ * (1 + baseline_direction * SLIPPAGE)
+            baseline_sl = baseline_entry - baseline_direction * risk
+            baseline_tp = baseline_entry + baseline_direction * reward
+            if baseline_direction == direction:
+                # Preserve absolute H2 levels (avoid cancellation round-off).
+                baseline_sl, baseline_tp = sl, tp
+            counterfactual, _ = _trade(
+                symbol,
+                "BUY" if baseline_direction == 1 else "SELL",
+                signal_time,
+                signal_price,
+                idx,
+                last,
+                baseline_entry,
+                baseline_sl,
+                baseline_tp,
+                times,
+                prices,
+            )
+            candidates.append(counterfactual)
         actual.append(trade)
-        baseline.append(counterfactual)
-        # Only the hypothesis book gates the next event: the coin must never change
-        # which real signals are sampled (baseline_exit_idx is intentionally unused).
-        del baseline_exit_idx
+        baseline.append(candidates if both_baselines else candidates[0])
+        # Only the hypothesis book gates events, never either coin outcome.
         next_free = exit_idx + 1
     return actual, baseline
 
@@ -404,25 +414,71 @@ def summarize_hypothesis(
         summary["acceptance_split"] = "holdout"
     if not set(SYMBOLS).issubset(t.symbol for t in trades):
         summary["verdict"] = "DIAGNOSTIC"
-        summary["note"] = "Diagnostic only: incomplete registered eight-symbol universe."
+        summary["note"] = (
+            "Diagnostic only: incomplete registered eight-symbol universe."
+        )
     return summary
 
 
-def _run(datasets: dict[str, pd.DataFrame], split: str) -> dict:
+def positive_workers(value: str) -> int:
+    """Argparse type shared by the two offline backtests."""
+    workers = int(value)
+    if workers < 1:
+        raise argparse.ArgumentTypeError("workers must be at least 1")
+    return workers
+
+
+def _run(
+    datasets: dict[str, pd.DataFrame],
+    split: str,
+    workers: int = 1,
+    hypotheses=("H1", "H2"),
+) -> dict:
     results = {}
-    for hypothesis in ("H1", "H2"):
-        actual, baseline = [], []
-        rng = np.random.default_rng(SEED)
-        for symbol in SYMBOLS:
-            if symbol not in datasets:
-                continue
-            a, b = backtest_symbol(symbol, datasets[symbol], hypothesis, rng)
-            actual.extend(a)
-            baseline.extend(b)
-        results[hypothesis] = (
-            select_split(actual, split),
-            select_split(baseline, split),
-        )
+    # Spawn avoids forking NumPy/BLAS threads or inheriting all loaded datasets.
+    context = (
+        ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn"))
+        if workers > 1
+        else nullcontext()
+    )
+    with context as pool:
+        for hypothesis in hypotheses:
+            actual, baseline = [], []
+            rng = np.random.default_rng(SEED)
+            # Submit independent symbols, but always consume in registered order.
+            pending = (
+                {
+                    symbol: pool.submit(
+                        _backtest_symbol,
+                        symbol,
+                        datasets[symbol],
+                        hypothesis,
+                        both_baselines=True,
+                    )
+                    for symbol in SYMBOLS
+                    if symbol in datasets
+                }
+                if pool is not None
+                else {}
+            )
+            for symbol in SYMBOLS:
+                if symbol not in datasets:
+                    continue
+                if pool is None:
+                    a, b = backtest_symbol(symbol, datasets[symbol], hypothesis, rng)
+                else:
+                    a, candidates = pending.pop(symbol).result()
+                    # Scalar draws preserve NumPy's buffered integer stream exactly,
+                    # including symbol boundaries and odd event counts. No reseeding.
+                    b = [pair[0 if rng.integers(0, 2) else 1] for pair in candidates]
+                actual.extend(a)
+                baseline.extend(b)
+            # Holdout's legacy path keeps symbol order rather than select_split.
+            results[hypothesis] = (
+                (actual, baseline)
+                if split == "holdout"
+                else (select_split(actual, split), select_split(baseline, split))
+            )
     return results
 
 
@@ -476,6 +532,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Explicit single-use holdout decision; only Validate survivors are tested",
     )
+    parser.add_argument(
+        "--workers",
+        type=positive_workers,
+        default=1,
+        help="Per-symbol processes (default: 1, sequential); recommend at most 4 with ~3 GB free RAM",
+    )
     args = parser.parse_args(argv)
     if args.split == "holdout" and not args.confirm_holdout:
         parser.error("holdout requires --confirm-holdout; it is single-use")
@@ -489,11 +551,11 @@ def main(argv: list[str] | None = None) -> int:
         )
     symbols = [symbol for symbol in SYMBOLS if symbol in args.symbols]
     try:
-        explore = _run(load_split(symbols, "explore"), "explore")
+        explore = _run(load_split(symbols, "explore"), "explore", args.workers)
         if args.split == "explore":
             current = explore
         else:
-            current = _run(load_split(symbols, "validate"), "validate")
+            current = _run(load_split(symbols, "validate"), "validate", args.workers)
         eligible = ["H1", "H2"]
         if args.split == "holdout":
             eligible = [
@@ -508,15 +570,12 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("No hypothesis passed Validate; Holdout data not read")
             # Load only after eligibility, simulate only survivors.
             datasets = load_split(symbols, "holdout")
-            current = {}
-            for hypothesis in eligible:
-                actual, baseline = [], []
-                rng = np.random.default_rng(SEED)
-                for symbol in symbols:
-                    a, b = backtest_symbol(symbol, datasets[symbol], hypothesis, rng)
-                    actual.extend(a)
-                    baseline.extend(b)
-                current[hypothesis] = actual, baseline
+            missing = [symbol for symbol in symbols if symbol not in datasets]
+            if missing:
+                raise ValueError(
+                    "Missing registered holdout symbols: " + ", ".join(missing)
+                )
+            current = _run(datasets, "holdout", args.workers, hypotheses=eligible)
         report = {
             "split": args.split,
             "symbols": symbols,
