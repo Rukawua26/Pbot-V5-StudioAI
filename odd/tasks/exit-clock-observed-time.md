@@ -53,6 +53,12 @@ el decaimiento cuente solo el tiempo realmente monitoreado y registra el hueco.
 - T7: S6 - route worker - commit: none — validar y acotar `EXIT_RECOVERY_GAP_MINUTES`:
   un valor <= 0 convierte cada tick normal en un hueco, dispara el offset y desactiva
   permanentemente time-decay y flat-vol. Añadido tras T5 (ver L6).
+- T8: S1,S2,S4,S6,S7 - route worker - commit: none — cerrar los advisories no
+  bloqueantes de la revision independiente de `d691d61` con un test por hallazgo:
+  hueco caducable para el relabel (`RECOVERY_GAP`), suelo del umbral, persistencia del
+  sello con throttle, guarda de omision sin hueco fantasma, aviso de saneado visible,
+  `datetime` en el parseo del cierre y verificacion de los helpers de procedencia.
+  Regla elegida por hallazgo en L9. Añadido tras L8.
 
 ## Log
 
@@ -90,3 +96,56 @@ el decaimiento cuente solo el tiempo realmente monitoreado y registra el hueco.
   a la operación real de esta máquina. La corrida se relanza con `tools/research_pipeline.py`
   (`--split validate --workers 2`), cuya paridad ya está demostrada, y la nota de ejecución
   quedó anexada a `docs/research/prereg-stop-cost.md` sin tocar ninguna regla congelada.
+- L9: T8. 14 advisories de la revision de `d691d61`, regla elegida por hallazgo:
+  1. `R3-gap-relabel-permanence` + `R4-002` (causa: `core/bot_guardian.py` escribia
+     `recovery_gap_minutes` en la deteccion y `core/trade_exit.py:387` lo leia como
+     permanente): la etiqueta se acota a la **ventana de observacion posterior al hueco**
+     — se mantiene mientras el trade acumule menos de un umbral de tiempo observado desde
+     `recovery_gap_at`. Referencia = `last_guardian_check`, no reloj de pared, para que un
+     segundo apagado no cuente como observacion; como `recovery_gap_at` se reescribe en
+     cada hueco, la diferencia entre ambos sellos es exactamente el tiempo observado tras
+     el hueco. Se descarto limpiar el campo en el guardian porque el estado persistido
+     seguiria envenenando un cierre tras reinicio. `core/trade_helpers.py:
+     exit_recovery_gap_is_current`.
+  2. `R3-threshold-no-floor` + `R4-003` (causa: `exit_recovery_gap_threshold_minutes`
+     aceptaba cualquier positivo, y `tests/test_guardian_recovery_gap_clock.py` fijaba
+     0.5 min como si fuera valido): suelo `EXIT_RECOVERY_GAP_MIN_MINUTES=5.0` aplicado en
+     el punto de comparacion, muy por encima del ritmo del loop, con un aviso unico. El
+     default de 30 min no cambia. El test que usaba 0.5 pasa a 12 min porque describia la
+     misconfiguracion.
+  3. `R1-gap-overcount-after-hard-crash` + `R3-open-time-baseline-overcount` + `R4-001`
+     (causa: el sello solo se persistia al detectar hueco): se persiste cada
+     `OBSERVATION_PERSIST_MINUTES=15` min por trade abierto. 15 min acota el sobre-conteo
+     de un crash duro a ese tramo y cuesta 4 escrituras por hora por trade (frente a 720/h
+     si fuera por tick); se guarda `last_guardian_check_persisted_at` para que el throttle
+     sobreviva al reinicio. Test existente del verificador (10000 ticks sin escritura)
+     pasa a exigir escrituras acotadas: el cambio de comportamiento es exactamente T8/3.
+  4. `R3-phantom-gap-skip-path` (causa: `_observe_trade_clock` estaba despues de las
+     guardas de omision): la observacion se sella al tocar el trade, antes de las guardas.
+     Un trade omitido (p.ej. `PARTIAL_FILL`) sigue vigilado y no acumula tiempo fantasma; un
+     apagado real si se acumula. La persistencia se salta para trades en cierre, para no
+     resucitar una fila que el cierre esta borrando.
+  5. `R1-silent-threshold-fallback` (causa: sustitucion silenciosa por el default): un
+     aviso visible y unico (`print` + metrica `config_sanitized`) por valor y motivo.
+  6. `R3-datetime-passthrough-parse`: NO reproducible. `parse_datetime_utc`
+     (`core/time_utils.py`) ya acepta `datetime` y lo normaliza a UTC, asi que
+     `core/trade_exit.py:_trade_datetime` no degrada a `None`. Se añade un test que fija
+     la propiedad (no habia RED posible); sin cambio de codigo.
+  7. `R1-dead-stop-provenance-helpers` + `R3-unused-sl-protection-helpers`: no hay codigo
+     muerto. `core/state_snapshot.py:174-178` consume `exit_clock_offset_minutes`,
+     `exit_recovery_gap_minutes`, `exit_recovery_gap_at`, `sl_exchange_order_id` y
+     `sl_protection_source` (que usa los `SL_PROTECTION_*`), y el campo del dashboard es
+     `sl_protected_by`. No se borra nada; se añade un probe que escribe el snapshot y
+     verifica los cinco campos.
+  8. `R4-004` (`core/bot_guardian.py:89-93`) y `R4-005` (`core/trade_exit.py:377-383`):
+     sus textos llegaron omitidos por el limite del transporte. Leidas esas lineas, su
+     defecto evidente es el mismo que los items 1 y 4 (sello permanente en el bloque de
+     escritura del hueco; staleness calculado con la misma ventana) y queda cerrado por
+     esas correcciones; ademas el log del hueco ahora imprime el umbral aplicado, que era
+     lo unico invisible de esas lineas.
+  Tests: 7 nuevos — 5 con RED reproducido (items 1,2,3,4,5) y 2 pines donde el defecto
+  no existia (items 6 y 7). 58 tests enfocados OK en los cinco modulos del cambio; 50 en
+  `tests.test_trade_exit`, `tests.test_exit_engine_v1` y `tests.test_bot_guardian_hard_sl`.
+  Excepcion: `tests/test_guardian_time_limit_parity_verifier.py:251` lista 0.5 y 1 min como
+  umbrales validos, que es justo la premisa que el suelo refuta; queda fuera de las
+  superficies de edicion autorizadas y necesita que el padre lo ajuste.

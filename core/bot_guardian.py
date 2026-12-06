@@ -53,6 +53,62 @@ def _parse_observed_timestamp(value):
         return None
 
 
+# T8/R1-gap-overcount-after-hard-crash: el sello de observacion se persiste como
+# mucho una vez cada este intervalo. Un crash duro solo puede sobre-contar ese
+# tramo (15 min) en vez de toda la ventana no persistida, y el coste es como mucho
+# una escritura cada 15 min por trade abierto en lugar de una por tick (720/h).
+OBSERVATION_PERSIST_MINUTES = 15.0
+
+# Estados en los que el guardian no opera el trade: se observa (estampa) pero no
+# se persiste, para no resucitar una fila que el cierre esta borrando.
+_CLOSING_TRADE_STATES = frozenset(
+    {
+        TradeStatus.CLOSING_INITIATED.value,
+        TradeStatus.EMERGENCY_CLOSE_PENDING.value,
+        TradeStatus.EXIT_SENT.value,
+        "TP1_EXIT_AMBIGUOUS",
+        "HARD_SL_AMEND_FAILED",
+        "HARD_SL_AMEND_CANCEL_AMBIGUOUS",
+    }
+)
+
+
+def _trade_is_closing(trade: dict) -> bool:
+    if bool(trade.get("closing_in_progress")):
+        return True
+    return str(trade.get("status") or "") in _CLOSING_TRADE_STATES
+
+
+def _observation_persist_due(trade: dict, now_dt) -> bool:
+    """True cuando toca persistir el sello de observacion (throttle, nunca por tick)."""
+    last_persisted = _parse_observed_timestamp(
+        trade.get("last_guardian_check_persisted_at")
+    )
+    if last_persisted is None:
+        return True
+    elapsed_minutes = (now_dt - last_persisted).total_seconds() / 60.0
+    if elapsed_minutes < 0.0:
+        return True
+    return elapsed_minutes >= OBSERVATION_PERSIST_MINUTES
+
+
+def _persist_throttled_observation(bot, trade_key: str, trade: dict) -> None:
+    """Persiste el sello con el mismo patron defensivo que el resto del loop.
+
+    Solo para el sello periodico: un trade en cierre no se persiste (resucitaria
+    una fila que el cierre esta borrando) y un bot sin escritura de estado no puede
+    tumbar el reloj de observacion.
+    """
+    if _trade_is_closing(trade):
+        return
+    save_state = getattr(getattr(bot, "brain", None), "save_active_trade_state", None)
+    if not callable(save_state):
+        return
+    db_lock = getattr(bot, "db_lock", None)
+    with db_lock or nullcontext():
+        save_state(trade_key, trade)
+
+
 def _observe_trade_clock(bot, symbol: str, trade: dict, now_dt=None) -> bool:
     """Marca el trade como observado y acumula el hueco de monitoreo (S1/S6/S7).
 
@@ -60,6 +116,9 @@ def _observe_trade_clock(bot, symbol: str, trade: dict, now_dt=None) -> bool:
     nunca hubo una) y suma al unico escalar `clock_offset_minutes` los minutos en
     que el bot no estaba mirando el trade. Devuelve True cuando detecta un hueco
     y persiste el estado para que el cierre pueda etiquetarlo (S2).
+
+    T8: el sello tambien se persiste periodicamente con throttle, para que un
+    crash duro no convierta toda la ventana no persistida en tiempo no observado.
     """
     now_dt = now_dt or utc_now()
     trade_key = str(trade.get("trade_key") or symbol)
@@ -68,6 +127,7 @@ def _observe_trade_clock(bot, symbol: str, trade: dict, now_dt=None) -> bool:
         baseline = _parse_observed_timestamp(trade.get("open_time"))
 
     gap_minutes = 0.0
+    gap_threshold = 0.0
     if baseline is not None:
         elapsed_minutes = (now_dt - baseline).total_seconds() / 60.0
         # S6/T7: el umbral se sanea en el punto de comparacion para que un valor
@@ -79,20 +139,27 @@ def _observe_trade_clock(bot, symbol: str, trade: dict, now_dt=None) -> bool:
             gap_minutes = elapsed_minutes
 
     trade["last_guardian_check"] = now_dt.isoformat()
-    if gap_minutes <= 0.0:
-        return False
 
-    trade["clock_offset_minutes"] = exit_clock_offset_minutes(trade) + gap_minutes
-    trade["recovery_gap_minutes"] = gap_minutes
-    trade["recovery_gap_at"] = now_dt.isoformat()
-    trade["recovery_gap_count"] = int(trade.get("recovery_gap_count") or 0) + 1
-    bot.log(
-        f"⏱️ RECOVERY_GAP {symbol}: {gap_minutes:.1f}m sin observacion | "
-        f"offset_acumulado={trade['clock_offset_minutes']:.1f}m"
-    )
-    with bot.db_lock:
-        bot.brain.save_active_trade_state(trade_key, trade)
-    return True
+    if gap_minutes > 0.0:
+        trade["clock_offset_minutes"] = exit_clock_offset_minutes(trade) + gap_minutes
+        trade["recovery_gap_minutes"] = gap_minutes
+        trade["recovery_gap_at"] = now_dt.isoformat()
+        trade["recovery_gap_count"] = int(trade.get("recovery_gap_count") or 0) + 1
+        trade["last_guardian_check_persisted_at"] = now_dt.isoformat()
+        bot.log(
+            f"⏱️ RECOVERY_GAP {symbol}: {gap_minutes:.1f}m sin observacion | "
+            f"offset_acumulado={trade['clock_offset_minutes']:.1f}m | "
+            f"umbral={gap_threshold:.1f}m"
+        )
+        if not _trade_is_closing(trade):
+            with bot.db_lock:
+                bot.brain.save_active_trade_state(trade_key, trade)
+        return True
+
+    if baseline is not None and _observation_persist_due(trade, now_dt):
+        trade["last_guardian_check_persisted_at"] = now_dt.isoformat()
+        _persist_throttled_observation(bot, trade_key, trade)
+    return False
 
 
 def _sl_tightened(side: str, previous_sl: float, new_sl: float) -> bool:
@@ -443,6 +510,14 @@ def run_guardian_loop(bot):
                     t = snapshot.get(s)
                     if not t:
                         continue
+
+                    # S1/S6/T8: reloj de observacion. Se sella para todo trade que el
+                    # loop toca, antes de las guardas que lo omiten: un trade saltado
+                    # (p.ej. PARTIAL_FILL) sigue vigilado, asi que el tramo omitido no
+                    # puede contabilizarse como hueco de monitoreo. Un hueco de
+                    # apagado real si se acumula; un tick normal no acumula nada.
+                    _observe_trade_clock(bot, s, t)
+
                     if (
                         t.get("closing_in_progress")
                         or t.get("status") == TradeStatus.CLOSING_INITIATED.value
@@ -499,9 +574,8 @@ def run_guardian_loop(bot):
                         )
                         continue
 
-                    # S1/S6: reloj de observacion. Un hueco de apagado suma minutos no
-                    # observados al trade; un tick normal no acumula nada.
-                    _observe_trade_clock(bot, s, t)
+                    # S1/S6: reloj de observacion (ya sellado arriba, antes de las
+                    # guardas de omision).
 
                     # Armamos el bailout de confianza solo cuando ya existe una lectura válida.
                     # Antes de eso usamos la confianza de entrada como baseline para no abortar con un fallback ficticio.

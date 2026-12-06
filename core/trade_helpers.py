@@ -10,7 +10,9 @@ from typing import Any
 from config import Config
 from core.execution_telemetry import append_execution_event
 from core.risk_policy import evaluate_entry_risk_decision, record_risk_decision
+from core.runtime_metrics import append_runtime_metric
 from core.symbol_utils import normalize_position_symbol
+from core.time_utils import parse_datetime_utc, utc_now
 from core.trade_state import open_trade_statuses
 from tools.learning import shadow_logger
 from tools.notifier import send_telegram_msg
@@ -20,6 +22,17 @@ SIMULATED_WALLET_META_KEY = "simulated_wallet_state_v1"
 # Default documentado de `Config.EXIT_RECOVERY_GAP_MINUTES` (S6). Se repite aqui
 # como red de seguridad: si la config llega corrupta no puede servir de fallback.
 EXIT_RECOVERY_GAP_FALLBACK_MINUTES = 30.0
+
+# Suelo del umbral de hueco (T8/R3-threshold-no-floor). Un valor positivo pero
+# diminuto (0.5 min) hace que cada tick del guardian supere el umbral: el offset
+# crece en cada tick, time-decay y flat-vol quedan desarmados para siempre y la DB
+# se escribe en cada tick. 5 minutos queda muy por encima del ritmo del loop, asi
+# que ninguna misconfiguracion plausible (0.5, 1, 2 min) puede cruzar el suelo.
+EXIT_RECOVERY_GAP_MIN_MINUTES = 5.0
+
+# Avisos de saneado ya emitidos: el umbral se sanea en el punto de comparacion
+# (una vez por tick), pero el aviso tiene que ser exactamente uno (T8/R1).
+_RECOVERY_GAP_WARNED: set[tuple[str, str]] = set()
 
 # Origen de la proteccion de un trade abierto (S3). El prefijo es el id falso que
 # usa la ejecucion simulada en `core/execution_adapters.py`.
@@ -390,21 +403,114 @@ def sl_protection_source(trade: dict[str, Any]) -> str:
     return SL_PROTECTION_UNVERIFIED
 
 
+def _warn_recovery_gap_threshold(configured: Any, used: float, reason: str) -> None:
+    """Aviso visible y unico cuando el umbral configurado se sustituye o sube.
+
+    El saneado ocurre en el punto de comparacion, o sea en cada tick del guardian;
+    el aviso se emite una sola vez por valor y motivo para no inundar el log pero
+    para que nadie se entere tarde de que `EXIT_RECOVERY_GAP_MINUTES` no se respeta.
+    """
+    key = (f"{type(configured).__name__}:{configured!r}", reason)
+    if key in _RECOVERY_GAP_WARNED:
+        return
+    _RECOVERY_GAP_WARNED.add(key)
+    message = (
+        f"⚠️ EXIT_RECOVERY_GAP_MINUTES={configured!r} {reason}; "
+        f"usando {float(used):.1f} min (default documentado "
+        f"{EXIT_RECOVERY_GAP_FALLBACK_MINUTES:.0f} min, suelo "
+        f"{EXIT_RECOVERY_GAP_MIN_MINUTES:.0f} min)"
+    )
+    print(message, flush=True)
+    append_runtime_metric(
+        "config_sanitized",
+        {
+            "key": "EXIT_RECOVERY_GAP_MINUTES",
+            "configured": repr(configured)[:80],
+            "used": float(used),
+            "reason": reason,
+        },
+    )
+
+
 def exit_recovery_gap_threshold_minutes(configured: Any) -> float:
-    """Umbral saneado para distinguir un hueco de un tick normal (S6/T7).
+    """Umbral saneado para distinguir un hueco de un tick normal (S6/T7/T8).
 
     Un umbral no numerico, no finito o <= 0 convertiria todo tick normal en un
     hueco: el offset creceria sin control y time-decay/flat-vol quedarian
     desactivados para siempre. En ese caso se usa el default documentado de la
-    configuracion (30 min, el mismo de `EXIT_RECOVERY_GAP_MINUTES`).
+    configuracion (30 min, el mismo de `EXIT_RECOVERY_GAP_MINUTES`). Un valor
+    positivo pero por debajo de `EXIT_RECOVERY_GAP_MIN_MINUTES` produce el mismo
+    dano, asi que se sube al suelo. Ambas sustituciones avisan una sola vez.
     """
     try:
         threshold = float(configured)
     except (TypeError, ValueError):
+        _warn_recovery_gap_threshold(
+            configured, EXIT_RECOVERY_GAP_FALLBACK_MINUTES, "no es numerico"
+        )
         return EXIT_RECOVERY_GAP_FALLBACK_MINUTES
     if not math.isfinite(threshold) or threshold <= 0.0:
+        _warn_recovery_gap_threshold(
+            configured, EXIT_RECOVERY_GAP_FALLBACK_MINUTES, "no es positivo y finito"
+        )
         return EXIT_RECOVERY_GAP_FALLBACK_MINUTES
+    if threshold < EXIT_RECOVERY_GAP_MIN_MINUTES:
+        _warn_recovery_gap_threshold(
+            configured, EXIT_RECOVERY_GAP_MIN_MINUTES, "esta por debajo del suelo"
+        )
+        return EXIT_RECOVERY_GAP_MIN_MINUTES
     return threshold
+
+
+def exit_recovery_gap_is_current(
+    trade: dict[str, Any],
+    threshold_minutes: Any = None,
+) -> bool:
+    """True solo mientras el ultimo hueco pueda explicar este cierre (S2/T8).
+
+    `recovery_gap_minutes` se escribia al detectar el hueco y nunca se limpiaba ni
+    envejecia, asi que dias despues cualquier HARD_SL/UNKNOWN se renombraba a
+    `RECOVERY_GAP` aunque el trade hubiera estado observado sin interrupcion hasta
+    el cierre. La etiqueta de recuperacion se acota a la ventana de observacion
+    posterior al hueco: si el trade acumulo mas de un umbral de tiempo observado
+    desde el hueco, el cierre ya no es consecuencia de la recuperacion.
+
+    La referencia es `last_guardian_check` (ultima vez que el bot miro el trade),
+    no el reloj de pared: un segundo apagado no se convierte en observacion. Y como
+    `recovery_gap_at` se reescribe en cada hueco, entre ese sello y la ultima
+    observacion no existe ningun otro hueco: la diferencia entre ambos sellos es
+    exactamente el tiempo observado posterior al hueco.
+
+    Sin sello interpretable (`recovery_gap_at` corrupto o de una version previa) se
+    conserva la etiqueta: fallar del lado de marcar el contexto de recuperacion es
+    seguro, y el heuristico legacy de staleness sigue cubriendo el resto.
+    """
+    if exit_recovery_gap_minutes(trade) <= 0.0:
+        return False
+    gap_raw = exit_recovery_gap_at(trade)
+    if gap_raw is None:
+        return True
+    try:
+        gap_dt = parse_datetime_utc(gap_raw)
+    except (TypeError, ValueError):
+        return True
+    reference_raw = trade.get("last_guardian_check")
+    if reference_raw is None or reference_raw == "":
+        reference_dt = utc_now()
+    else:
+        try:
+            reference_dt = parse_datetime_utc(reference_raw)
+        except (TypeError, ValueError):
+            reference_dt = utc_now()
+    observed_since_gap = (reference_dt - gap_dt).total_seconds() / 60.0
+    if observed_since_gap < 0.0:
+        observed_since_gap = 0.0
+    threshold = exit_recovery_gap_threshold_minutes(
+        Config.EXIT_RECOVERY_GAP_MINUTES
+        if threshold_minutes is None
+        else threshold_minutes
+    )
+    return observed_since_gap <= threshold
 
 
 def _calculate_pnl_and_metrics(

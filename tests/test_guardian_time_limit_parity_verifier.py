@@ -21,6 +21,7 @@ from core.bot_guardian import _observe_trade_clock, run_guardian_loop
 from core.time_utils import utc_now
 from core.trade_helpers import (
     EXIT_RECOVERY_GAP_FALLBACK_MINUTES,
+    EXIT_RECOVERY_GAP_MIN_MINUTES,
     exit_clock_offset_minutes,
     exit_recovery_gap_threshold_minutes,
 )
@@ -248,7 +249,16 @@ class S6T7ThresholdSanitizationTest(unittest.TestCase):
         float("inf"),
         float("-inf"),
     )
-    VALID = (0.5, 1, 5, 29.9, 30, 60, 1440, "45", 1e6)
+    VALID = (5, 29.9, 30, 60, 1440, "45", 1e6)
+
+    def test_thresholds_below_the_floor_are_raised(self):
+        """Un umbral positivo pero menor que el suelo convierte cada tick en hueco (R3/R4-003)."""
+        for configured in (0.5, 1, 4.9):
+            with self.subTest(configured=configured):
+                self.assertEqual(
+                    exit_recovery_gap_threshold_minutes(configured),
+                    EXIT_RECOVERY_GAP_MIN_MINUTES,
+                )
 
     def test_sanitizer_table(self):
         for configured in self.INVALID:

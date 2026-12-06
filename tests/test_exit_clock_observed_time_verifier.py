@@ -124,6 +124,8 @@ class S7NoPerTickAccumulationTest(unittest.TestCase):
     def test_ten_thousand_normal_ticks_keep_offset_empty(self):
         from datetime import timedelta
 
+        from core import bot_guardian
+
         open_time = NOW.isoformat()
         trade = {"symbol": "BTCUSDT", "trade_key": "BTCUSDT", "open_time": open_time}
         bot = SimpleNamespace(
@@ -132,12 +134,20 @@ class S7NoPerTickAccumulationTest(unittest.TestCase):
             brain=SimpleNamespace(save_active_trade_state=MagicMock()),
         )
         moment = NOW
-        for _ in range(10000):
+        ticks = 10000
+        for _ in range(ticks):
             moment += timedelta(seconds=5)
             _observe_trade_clock(bot, "BTCUSDT", trade, moment)
         self.assertNotIn("clock_offset_minutes", trade)
         self.assertEqual(trade["open_time"], open_time)
-        bot.brain.save_active_trade_state.assert_not_called()
+        # T8/R1-gap-overcount-after-hard-crash: antes el sello solo se persistia al
+        # detectar un hueco, asi que un crash duro sobre-contaba toda la ventana no
+        # persistida. Ahora se persiste con throttle: nunca por tick, y como mucho
+        # una escritura por `OBSERVATION_PERSIST_MINUTES` (10000 ticks -> ~56).
+        total_minutes = ticks * 5 / 60.0
+        expected_max = int(total_minutes / bot_guardian.OBSERVATION_PERSIST_MINUTES) + 2
+        self.assertLessEqual(bot.brain.save_active_trade_state.call_count, expected_max)
+        self.assertGreaterEqual(bot.brain.save_active_trade_state.call_count, 1)
 
 
 class S2GapSurvivesRestoreTest(unittest.TestCase):
@@ -277,6 +287,71 @@ class S4S5RealLabelMatrixTest(unittest.TestCase):
     def test_only_hard_sl_and_unknown_are_relabelled_in_real(self):
         self.assertEqual(self._close("Hard SL (3%)"), ("RECOVERY_GAP", 1))
         self.assertEqual(self._close(""), ("RECOVERY_GAP", 1))
+
+
+class S4SnapshotWiringTest(unittest.TestCase):
+    """T8/R1+R3 provenance helpers: el dashboard sigue consumiendolos.
+
+    Los advisories `R1-dead-stop-provenance-helpers` y
+    `R3-unused-sl-protection-helpers` quedaron abiertos porque el wiring del
+    snapshot llego en un commit posterior. `core/state_snapshot.py:174-178` es el
+    consumidor real de `exit_clock_offset_minutes`, `exit_recovery_gap_minutes`,
+    `exit_recovery_gap_at`, `sl_exchange_order_id` y `sl_protection_source`; este
+    probe fija que ninguno es codigo muerto ni se puede borrar.
+    """
+
+    FIELDS = (
+        "clock_offset_minutes",
+        "recovery_gap_minutes",
+        "recovery_gap_at",
+        "sl_exchange_order_id",
+        "sl_protected_by",
+    )
+
+    def test_dashboard_snapshot_still_derives_the_exit_clock_and_sl_provenance(self):
+        import json
+
+        from core import state_snapshot
+        from core.trade_helpers import SL_PROTECTION_PROCESS
+
+        trade = {
+            "symbol": "BTCUSDT",
+            "side": "BUY",
+            "entry": 50000.0,
+            "amount": 0.001,
+            "is_shadow": True,
+            "open_time": NOW.isoformat(),
+            "sl": 49000.0,
+            "sl_exchange_order_id": "shadow-sl-abcdef",
+            "clock_offset_minutes": 90.0,
+            "recovery_gap_minutes": 90.0,
+            "recovery_gap_at": NOW.isoformat(),
+        }
+        bot = SimpleNamespace(
+            lock=RLock(),
+            db_lock=RLock(),
+            active_trades={"BTCUSDT": trade},
+            balance=1000.0,
+            available_balance=1000.0,
+            brain=SimpleNamespace(get_stats=MagicMock(return_value={})),
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "state.json"
+            with (
+                patch.object(state_snapshot, "STATE_FILE", str(path)),
+                patch.object(Config, "PAPER_MODE", True),
+            ):
+                state_snapshot._write_state_snapshot(bot)
+            snapshot = json.loads(path.read_text(encoding="utf-8"))
+        entries = snapshot["shadow_trades"]
+        self.assertEqual(len(entries), 1)
+        for field in self.FIELDS:
+            self.assertIn(field, entries[0])
+        self.assertEqual(entries[0]["sl_protected_by"], SL_PROTECTION_PROCESS)
+        self.assertEqual(entries[0]["sl_exchange_order_id"], "shadow-sl-abcdef")
+        self.assertEqual(entries[0]["recovery_gap_at"], NOW.isoformat())
+        self.assertAlmostEqual(entries[0]["clock_offset_minutes"], 90.0, places=9)
+        self.assertAlmostEqual(entries[0]["recovery_gap_minutes"], 90.0, places=9)
 
 
 if __name__ == "__main__":

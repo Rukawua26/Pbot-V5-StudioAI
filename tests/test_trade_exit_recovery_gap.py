@@ -196,6 +196,56 @@ class CloseTradeRecoveryGapTest(unittest.TestCase):
         self.assertEqual(logged["is_dirty"], 0)
         self.assertEqual(logged["exit_reason"], "HARD_SL")
 
+    def test_old_gap_does_not_relabel_a_freshly_observed_stop(self):
+        # T8/R3-gap-relabel-permanence + R4-002: el hueco se escribia al detectarlo
+        # y nunca se limpiaba ni envejecia, asi que dias despues, con el trade
+        # observado sin interrupcion, cualquier HARD_SL/UNKNOWN se renombraba a
+        # RECOVERY_GAP con is_dirty=1 (SHADOW y REAL). El sello del hueco solo
+        # explica un cierre dentro de la ventana de observacion posterior.
+        stale_gap = {
+            "open_time": (NOW - timedelta(days=4)).isoformat(),
+            "last_guardian_check": NOW.isoformat(),
+            "clock_offset_minutes": 600.0,
+            "recovery_gap_minutes": 600.0,
+            "recovery_gap_at": (NOW - timedelta(days=3)).isoformat(),
+            "recovery_gap_count": 1,
+        }
+        for is_shadow in (False, True):
+            with self.subTest(is_shadow=is_shadow):
+                trade = _trade(dict(stale_gap, is_shadow=is_shadow))
+                logged = self._run_close(trade, "Hard SL (3%)", paper_mode=is_shadow)
+                self.assertEqual(logged["exit_reason"], "HARD_SL")
+                self.assertEqual(logged["is_dirty"], 0)
+
+        # Dentro de la ventana el contexto de recuperacion sigue etiquetando.
+        fresh_gap = _trade(
+            {
+                "open_time": (NOW - timedelta(hours=12)).isoformat(),
+                "last_guardian_check": NOW.isoformat(),
+                "clock_offset_minutes": 600.0,
+                "recovery_gap_minutes": 600.0,
+                "recovery_gap_at": (NOW - timedelta(minutes=10)).isoformat(),
+                "recovery_gap_count": 1,
+            }
+        )
+        logged = self._run_close(fresh_gap, "Hard SL (3%)", paper_mode=False)
+        self.assertEqual(logged["exit_reason"], "RECOVERY_GAP")
+        self.assertEqual(logged["is_dirty"], 1)
+
+    def test_in_memory_datetimes_are_accepted_by_close_time_parsing(self):
+        # T8/R3-datetime-passthrough-parse: el parseo del cierre acepta datetime en
+        # memoria. Si degradara a None, el trade pareceria no observado (stale) y
+        # un HARD_SL reciente se renombraria a RECOVERY_GAP.
+        trade = _trade(
+            {
+                "open_time": NOW - timedelta(hours=13),
+                "last_guardian_check": NOW - timedelta(minutes=5),
+            }
+        )
+        logged = self._run_close(trade, "Hard SL (3%)", paper_mode=False)
+        self.assertEqual(logged["exit_reason"], "HARD_SL")
+        self.assertEqual(logged["is_dirty"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

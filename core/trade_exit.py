@@ -17,7 +17,7 @@ from core.trade_helpers import (
     _module_available,
     _order_looks_filled,
     _release_simulated_margin,
-    exit_recovery_gap_minutes,
+    exit_recovery_gap_is_current,
     exit_recovery_gap_threshold_minutes,
 )
 from core.trade_helpers import (
@@ -369,6 +369,9 @@ def close_trade(
         now_dt = utc_now()
         open_time_dt = _trade_datetime(trade.get("open_time"))
         last_check_dt = _trade_datetime(trade.get("last_guardian_check"))
+        gap_threshold = exit_recovery_gap_threshold_minutes(
+            Config.EXIT_RECOVERY_GAP_MINUTES
+        )
 
         open_age_min = (
             (now_dt - open_time_dt).total_seconds() / 60.0 if open_time_dt else 0.0
@@ -377,14 +380,16 @@ def close_trade(
         stale_check = True
         if last_check_dt:
             stale_check_min = (now_dt - last_check_dt).total_seconds() / 60.0
-            if stale_check_min <= exit_recovery_gap_threshold_minutes(
-                Config.EXIT_RECOVERY_GAP_MINUTES
-            ):
+            if stale_check_min <= gap_threshold:
                 stale_check = False
 
         # S2/S5: el contexto de recuperacion se marca en PAPER/SHADOW/REAL, no solo
         # en shadow. S4: solo se renombra cuando la causa real no esta identificada.
-        if exit_recovery_gap_minutes(trade) > 0.0 or (
+        # T8/R3-gap-relabel-permanence + R4-002: el sello del hueco no puede ser
+        # permanente; solo explica un cierre dentro de la ventana de observacion
+        # posterior al hueco. Un HARD_SL observado de forma continua dias despues
+        # conserva su propia causa.
+        if exit_recovery_gap_is_current(trade, threshold_minutes=gap_threshold) or (
             open_age_min > 720.0 and stale_check
         ):
             pm_data["is_dirty"] = 1

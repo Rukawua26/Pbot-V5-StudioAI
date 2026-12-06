@@ -261,6 +261,9 @@ class Config(OperationalConfig, StrategyConfig):
     EXIT_FLAT_TIME_DECAY_BARS = _env_int("EXIT_FLAT_TIME_DECAY_BARS", 3)
     EXIT_FLAT_TIME_DECAY_ATR_MULT = _env_float("EXIT_FLAT_TIME_DECAY_ATR_MULT", 0.5)
     # Hueco de monitoreo (bot apagado) que se descuenta del reloj de salidas.
+    # Lo sanea `core.trade_helpers.exit_recovery_gap_threshold_minutes`: un valor no
+    # positivo cae al default y uno menor que `EXIT_RECOVERY_GAP_MIN_MINUTES` (5 min)
+    # se sube al suelo, porque desarmaria las salidas por tiempo. El default no cambia.
     EXIT_RECOVERY_GAP_MINUTES = _env_float("EXIT_RECOVERY_GAP_MINUTES", 30.0)
 
     # --- Global Market Provider (CoinGecko/CoinCap satélite read-only) ---

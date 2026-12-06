@@ -151,6 +151,22 @@ si cambia el default hay que tocar ambos. Hay un test que lo vigila.
 - El offset solo puede alargar la vida de la posicion, nunca acortarla; un baseline ausente o
 corrupto se resuelve contra `open_time` (cierre mas tarde, no antes). No puede provocar un
 cierre temprano ni un etiquetado incorrecto de una salida legitima.
+- Un sello de recuperacion no es un estado permanente. `recovery_gap_minutes` escrito una vez
+y leido para siempre renombraba a `RECOVERY_GAP` cualquier HARD_SL de dias despues; la
+etiqueta se acota a la ventana de observacion posterior al hueco
+(`exit_recovery_gap_is_current`). Todo estado derivado de un incidente necesita caducidad o
+ventana, no solo escritura.
+- Un umbral se sanea con suelo, no solo rechazando valores no positivos: 0.5 min era "valido"
+y desarmaba las tres salidas por tiempo escribiendo la DB en cada tick. Suelo de 5 min
+(`EXIT_RECOVERY_GAP_MIN_MINUTES`) en el punto de comparacion, con aviso una sola vez.
+- Todo sello que otro proceso lee tras un reinicio se persiste con throttle acotado (15 min,
+`OBSERVATION_PERSIST_MINUTES`), nunca solo en el evento excepcional ni en cada tick.
+- La observacion se sella al tocar el trade, antes de las guardas que lo omiten: "omitido por la
+logica" no es "no observado", y confundirlos regala tiempo fantasma que desarma las salidas
+por tiempo.
+- Un valor de configuracion sustituido en silencio es un incidente invisible: la sustitucion y
+el suelo emiten un aviso unico (`print` + metrica `config_sanitized`), ni uno por tick ni
+ninguno.
 
 Validacion: test-first. T1-T4 por writer; T6/T7 (Time Limit y guarda de umbral) despues de
 que la verificacion independiente detectara que el sintoma persistia por la via del Time
@@ -158,6 +174,12 @@ Limit. Verificacion independiente en dos rondas, PASS: paridad S3 con 3432 casos
 diferencias; 495 + 144 + 108 casos de la segunda ronda sin diferencias; revertir el cambio
 rompe 17 de 33 y 9+4 de 10 tests. Ruff, formato y `check_no_silent_pass.py` OK. Suite
 completa pendiente (no se corrio para no competir con un backtest en curso).
+
+Cierre de advisories (T8, revision de `d691d61`): hueco caducable para el relabel, suelo de
+umbral, persistencia con throttle, guarda de omision sin hueco fantasma, aviso de saneado,
+`datetime` aceptado en el parseo del cierre (ya lo era; queda fijado con test) y verificacion
+de que los helpers de procedencia del stop los consume `core/state_snapshot.py`. Detalle por
+hallazgo en L9 del documento ODD.
 
 ### 2026-11-20 - REAL: un stop solo cuenta como Hard SL si su trigger cubre el SL
 
