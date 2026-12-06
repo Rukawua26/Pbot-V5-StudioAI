@@ -37,6 +37,83 @@ Fuente versionada para cambios criticos, decisiones de diseno, invariantes y reg
 
 ## Cambios Criticos Registrados
 
+### 2026-12-07 - REAL: la adopcion externa acota su stop al presupuesto de riesgo
+
+Hallazgo (`odd/tasks/real-stop-risk-hardening.md`, T2/S2/S3): cuando el bot detectaba una
+posicion REAL que no habia abierto (wallet sync y reconciliacion bootstrap) la adoptaba con
+un stop literal +/-5% o una distancia ATR sin tope. $1000 de notional arriesgaban $50 aunque
+el presupuesto combinado fuese $5, y el stop mas laxo podia reemplazar proteccion existente
+sin verificar el reemplazo antes.
+
+Cambios:
+
+- `core/reconciliation.py:plan_adoption_stop` (compartido por ambas rutas): deriva el stop
+objetivo de `combined_risk_budget_usd(balance, RISK_PER_TRADE_PCT)` (`budget / amount`),
+nunca mas ajustado que un tick de precio y nunca mas laxo que el candidato ATR/porcentaje
+cuando ese es mas protector. Devuelve `required_stop`, `achievable_stop`, `target_stop`,
+`nominal_risk_usd` y `over_budget`; con entradas no finitas devuelve `None` y el caller
+conserva el fail-safe existente.
+- `core/bot_wallet_sync.py`: la adopcion usa el plan y coloca la proteccion FUERA de
+`bot.lock` (antes la red y `place_hard_sl` corrian dentro del lock).
+- Retencion: un stop existente verificado y al menos tan protector como el objetivo se
+conserva; un stop mas laxo o parcial se reemplaza en orden crear-validar-cancelar. La
+retencion se decide por NIVEL DE TRIGGER (`classify_adoption_stops`, compartido por ambas
+rutas): la identidad (`clientOrderId`, que toda orden manual de Binance lleva) no decide
+cobertura, asi que un stop externo mas protector nunca se clasifica como reemplazable. El
+wallet registra el id del stop mas laxo para que `_ensure_hard_sl_attached` valide el nuevo
+antes de cancelar y despues cancela el resto con `cancel_superseded_adoption_stops` (todos
+los stops laxos, no solo el primero).
+- Ventana post-lock: la seccion D del wallet re-valida que el trade adoptado siga siendo el
+registro vivo y `OPEN` en CADA frontera de red y de escritura (antes de leer stops, antes de
+colocar el `HARD SL`, antes de cada `save_active_trade_state` y antes de cancelar), no una
+sola vez al entrar en la seccion: un `close_trade` que se completa durante la lectura de
+`fetch_open_orders` no debe crear un stop huerfano ni reescribir la fila eliminada. El helper
+unico es `_adoption_boundary_open` (delegado como `guard=...` a `_classify_adopted_stops`,
+`_ensure_hard_sl_attached`, `_adopt_retained_hard_sl` y
+`_cancel_superseded_stops_after_replacement`), sin tomar `bot.lock` durante la red.
+- S3/L2: si el riesgo no cabe ni con el stop mas ajustado, se conserva la proteccion
+verificada, se emite el evento estructurado `ADOPTION_RISK_BUDGET_EXCEEDED` (symbol,
+required_stop, achievable_stop, budget_usd, protection_verified) y se activa HALT para
+resolucion manual. Si la proteccion no es verificable se mantiene el fail-safe de emergencia.
+
+Reglas preventivas:
+
+- No volver a un stop literal ni a una distancia ATR sin cota en adopciones REAL.
+- Cancelar un stop existente solo despues de validar el reemplazo; un stop mas laxo nunca se
+cancela antes, y cuando hay varios se cancelan todos tras el ACK.
+- Clasificar retencion por trigger, nunca por identidad de orden: un `clientOrderId` externo
+no convierte un stop mas protector en reemplazable.
+- Tras salir de `bot.lock`, re-validar el registro capturado en CADA frontera de red o
+escritura, no una vez al inicio: el snapshot no es autoridad de estado y el cierre puede
+llegar durante cualquier lectura previa a una escritura. Si el trade desaparecio, cambio de
+objeto o dejo de estar `OPEN`, no colocar, no cancelar y no guardar.
+- El presupuesto acota riesgo nominal en el stop, no perdidas realizadas ante gaps.
+- PAPER/SHADOW no adoptan posiciones: `sync_wallet` sale temprano en PAPER y la reconciliacion
+bootstrap exige un adapter real-capable.
+
+### 2026-12-07 - REAL: el riesgo nominal final respeta el presupuesto combinado
+
+Hallazgo (`odd/tasks/real-stop-risk-hardening.md`, T3/S4/S8): en REAL el unico guard final
+era `MAX_RISK_USD`. Un `override_usd_size`, un multiplicador de sizing o un minimo del
+exchange podian dejar un riesgo nominal por encima de `balance * RISK_PER_TRADE_PCT` sin
+veto, y entradas con balance/precio/stop/cantidad `NaN`, `inf` o `None` llegaban a enviar orden.
+
+Cambios:
+
+- `core/risk_engine.py:combined_risk_budget_usd`: `min(balance * pct, MAX_RISK_USD si > 0)`;
+`calculate_position_size_by_stop` lo reutiliza (misma aritmetica).
+- `core/trade_entry.py`: solo REAL (`not is_shadow and not PAPER_MODE`). Veto
+`REAL_RISK_INPUT_INVALID` (evento del mismo nombre) para balance/precio/stop/distancia/cantidad
+no finitos o no positivos, antes de persistir intencion; veto `FINAL_RISK_BUDGET_EXCEEDED`
+(evento `REAL_RISK_BUDGET_VETO`) tras el guard `FINAL_RISK_TOO_HIGH`, con el tamano final.
+
+Reglas preventivas:
+
+- Todo ajuste posterior al sizing (override, multiplicador, minimo del exchange) debe quedar
+bajo el mismo presupuesto; nunca subir el tamano para cumplir un minimo si el riesgo excede.
+- PAPER y SHADOW conservan su sizing y minimos anteriores; no aplicar este veto fuera de REAL.
+- No agregar una clave de config para el presupuesto: reutilizar `combined_risk_budget_usd`.
+
 ### 2026-12-06 - PC no 24/7: las salidas miden tiempo observado
 
 Hallazgo (`odd/tasks/exit-clock-observed-time.md`): el bot corre en una PC que se prende

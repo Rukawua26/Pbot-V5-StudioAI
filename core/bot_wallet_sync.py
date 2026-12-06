@@ -8,7 +8,15 @@ from core.execution_safety import (
     sl_side_for_trade_side,
 )
 from core.execution_telemetry import append_execution_event
-from core.reconciliation import generate_child_client_order_id, generate_order_ids
+from core.reconciliation import (
+    adoption_risk_budget_details,
+    cancel_superseded_adoption_stops,
+    classify_adoption_stops,
+    generate_child_client_order_id,
+    generate_order_ids,
+    halt_adoption_risk_budget,
+    plan_adoption_stop,
+)
 from core.symbol_utils import normalize_position_symbol
 from core.time_utils import parse_datetime_utc, utc_now
 from core.trade_helpers import _emergency_market_close
@@ -17,6 +25,7 @@ from tools.notifier import send_telegram_msg
 
 _OPEN_ENTRY_ORDER_LOOKUP_FAILED = object()
 _HARD_SL_ORDER_LOOKUP_FAILED = object()
+_ADOPTION_WINDOW_CLOSED = object()
 
 
 def _bool_reduce_only(order: dict) -> bool:
@@ -267,13 +276,64 @@ def _cancel_stale_sl(bot, symbol: str, stale_id: str, new_id) -> None:
         )
 
 
-def _ensure_hard_sl_attached(bot, symbol: str, trade: dict, info: dict):
+def _save_post_place_sl_if_window_open(
+    bot,
+    trade_key: str,
+    symbol: str,
+    trade: dict,
+    sl_order_id,
+    require_open: bool = False,
+) -> bool:
+    """Persist a placed HARD SL identity under ONE ascending lock pair.
+
+    The identity check and the write share a single ``bot.lock`` acquisition,
+    with ``bot.db_lock`` nested inside it (ascending order) and no network call
+    in either lock. Checking the window outside the lock leaves a CPU-only gap
+    where a ``close_trade`` deleting the row still gets the trade re-saved as
+    OPEN while ``active_trades`` no longer holds it (next sync:
+    LOCAL_TRADE_MISSING_BUT_PROTECTION_EXISTS).
+
+    ``require_open`` belongs to the adoption window, whose captured record must
+    still be OPEN; the shared repair path may legitimately persist from
+    ``HARD_SL_UNPROTECTED`` after a successful retry, where identity alone
+    already excludes a closed (deleted) trade.
+    """
+    with bot.lock:
+        if not _adoption_window_open(bot, trade_key, trade, require_open=require_open):
+            bot.log(
+                f"↩️ {symbol}: trade cerrado durante la colocación del HARD SL "
+                f"({sl_order_id}); no se re-escribe el registro."
+            )
+            return False
+        trade["status"] = "OPEN"
+        with bot.db_lock:
+            bot.brain.save_active_trade_state(trade_key, trade)
+    return True
+
+
+def _ensure_hard_sl_attached(
+    bot, symbol: str, trade: dict, info: dict, guard=None, trade_key=None
+):
+    """Attach or repair the HARD SL, re-validating optional caller boundaries.
+
+    ``guard(boundary) -> bool`` is supplied by the adoption path: it re-checks the
+    adoption window before every network call and every write, so a trade closed
+    meanwhile is never protected, cancelled or re-saved. ``trade_key`` is the
+    ``active_trades`` key of this trade, used by the post-place save to re-check
+    the same identity under ``bot.lock``.
+    """
+
+    def _window(boundary: str) -> bool:
+        return guard is None or guard(boundary)
+
     if trade.get("is_shadow") or Config.PAPER_MODE:
         return False
     stale_id = ""
     stale_in_book = False
     pending_coid = str(trade.get("sl_repair_pending_client_order_id") or "")
     if trade.get("sl_exchange_order_id"):
+        if not _window("antes de verificar el SL registrado"):
+            return False
         verified_sl = _find_verified_hard_sl_order(bot, symbol, trade, info)
         if verified_sl and verified_sl != "HALT":
             return False
@@ -286,6 +346,8 @@ def _ensure_hard_sl_attached(bot, symbol: str, trade: dict, info: dict):
         # placing a fresh SL for the full amount FIRST; the stale one stays in the
         # book (partial protection) until the replacement is confirmed.
         stale_id = str(trade.get("sl_exchange_order_id") or "")
+        if not _window("antes de comprobar el SL previo en el libro"):
+            return False
         stale_in_book = _stale_sl_in_book(bot, symbol, stale_id)
         if stale_in_book is _HARD_SL_ORDER_LOOKUP_FAILED:
             # Unknown book state: keep the recorded SL and halt instead of
@@ -301,6 +363,8 @@ def _ensure_hard_sl_attached(bot, symbol: str, trade: dict, info: dict):
             # ACKs/restarts. The counter counts completed repairs, not attempts.
             repair_count = int(trade.get("sl_repair_count") or 0) + 1
             seed = str(trade.get("entry_client_order_id") or stale_id)
+            if not _window("antes de reservar el clientOrderId de reparación"):
+                return False
             pending_coid = _repair_sl_client_order_id(seed, repair_count)
             trade["sl_repair_pending_client_order_id"] = pending_coid
             with bot.db_lock:
@@ -319,6 +383,8 @@ def _ensure_hard_sl_attached(bot, symbol: str, trade: dict, info: dict):
         lookup_trade["sl_exchange_order_id"] = None
     if pending_coid:
         lookup_trade["sl_client_order_id"] = pending_coid
+    if not _window("antes de buscar el SL de reemplazo"):
+        return False
     existing_sl = _find_existing_hard_sl_order(bot, symbol, lookup_trade)
     if existing_sl is _HARD_SL_ORDER_LOOKUP_FAILED:
         _halt_wallet_sync(
@@ -328,6 +394,8 @@ def _ensure_hard_sl_attached(bot, symbol: str, trade: dict, info: dict):
         )
         return False
     if existing_sl:
+        if not _window("antes de adoptar el SL existente"):
+            return False
         if stale_in_book:
             _cancel_stale_sl(bot, symbol, stale_id, existing_sl.get("id"))
         trade["sl_exchange_order_id"] = existing_sl.get("id")
@@ -367,6 +435,8 @@ def _ensure_hard_sl_attached(bot, symbol: str, trade: dict, info: dict):
         if bool(getattr(bot, "is_hedge_mode", False))
         else None
     )
+    if not _window("antes de colocar el HARD SL"):
+        return False
     sl_order = bot.execution.place_hard_sl(
         symbol,
         sl_side_str,
@@ -375,6 +445,14 @@ def _ensure_hard_sl_attached(bot, symbol: str, trade: dict, info: dict):
         client_order_id=sl_coid or None,
         params={"positionSide": hedge_position_side} if hedge_position_side else None,
     )
+    if not _window("tras colocar el HARD SL"):
+        # The trade closed while the order was in flight: never re-save the
+        # deleted row nor cancel/close anything else for it.
+        bot.log(
+            f"↩️ {symbol}: trade cerrado durante la colocación del HARD SL "
+            f"({(sl_order or {}).get('id')}); no se re-escribe el registro."
+        )
+        return False
     sl_ack_ok, sl_ack_reason = hard_sl_ack_looks_valid(
         sl_order,
         expected_symbol=symbol,
@@ -390,11 +468,15 @@ def _ensure_hard_sl_attached(bot, symbol: str, trade: dict, info: dict):
             trade["sl_repair_count"] = int(trade.get("sl_repair_count") or 0) + 1
             trade.pop("sl_repair_pending_client_order_id", None)
         trade["hard_sl_attach_fail_count"] = 0
-        trade["status"] = "OPEN"
-        with bot.db_lock:
-            bot.brain.save_active_trade_state(
-                str(trade.get("trade_key") or symbol), trade
-            )
+        if not _save_post_place_sl_if_window_open(
+            bot,
+            str(trade_key or trade.get("trade_key") or symbol),
+            symbol,
+            trade,
+            sl_order.get("id"),
+            require_open=guard is not None,
+        ):
+            return False
         bot.log(f"🛡️ HARD SL recuperado para {symbol}: {sl_order.get('id')}")
         if stale_in_book:
             _cancel_stale_sl(bot, symbol, stale_id, sl_order.get("id"))
@@ -622,6 +704,210 @@ def _manage_partial_fill_trade(bot, symbol: str, trade: dict, info: dict):
             )
 
 
+def _classify_adopted_stops(bot, symbol: str, trade: dict, info: dict, guard=None):
+    """Classify existing stops for an adoption by TRIGGER LEVEL (S2).
+
+    Mirrors bootstrap reconciliation through the shared classifier: an existing
+    stop at least as protective as the budget target is retained, and only
+    genuinely weaker stops are superseded. The order identity (clientOrderId,
+    which every manually placed Binance order carries) is never the criterion.
+
+    Returns ``(retained, superseded)`` or ``_HARD_SL_ORDER_LOOKUP_FAILED`` when
+    the book cannot be read: the caller then delegates to the shared repair path,
+    which halts instead of guessing.
+    """
+    fetch_open_orders = getattr(bot.execution, "fetch_open_orders", None)
+    if not callable(fetch_open_orders):
+        return None, []
+    if guard is not None and not guard("antes de leer los stops previos"):
+        return _ADOPTION_WINDOW_CLOSED
+    try:
+        open_orders = fetch_open_orders(symbol) or []
+    except Exception as error:
+        bot.log(
+            f"⚠️ No se pudo inspeccionar stops previos de {symbol} al adoptar: {error}"
+        )
+        return _HARD_SL_ORDER_LOOKUP_FAILED
+    # The read is the window: the close can land while the book is in flight.
+    if guard is not None and not guard("durante la lectura de los stops previos"):
+        return _ADOPTION_WINDOW_CLOSED
+    orders = [
+        order
+        for order in (open_orders if isinstance(open_orders, (list, tuple)) else [])
+        if isinstance(order, dict)
+    ]
+    return classify_adoption_stops(
+        {symbol: orders},
+        symbol,
+        str(trade.get("side") or ""),
+        float(trade.get("sl") or 0.0),
+        _price_tick(bot, symbol),
+        float(info.get("amount") or trade.get("amount") or 0.0),
+    )
+
+
+def _adopt_retained_hard_sl(
+    bot, trade_key: str, symbol: str, trade: dict, retained: dict, guard=None
+) -> bool:
+    """Adopt an existing stop that already covers the budget by trigger level.
+
+    Nothing is placed and nothing is cancelled: the stronger external protection
+    stays in the book, and its exchange/client identity is recorded so later
+    syncs recognise it as this trade's HARD SL.
+    """
+    trade["sl_exchange_order_id"] = retained.get("id")
+    retained_client_id = _order_client_id(retained)
+    if retained_client_id:
+        trade["sl_client_order_id"] = retained_client_id
+    trade["hard_sl_attach_fail_count"] = 0
+    trade["status"] = "OPEN"
+    if guard is not None and not guard("antes de guardar el SL externo retenido"):
+        return False
+    with bot.db_lock:
+        bot.brain.save_active_trade_state(trade_key, trade)
+    bot.log(
+        f"🛡️ SL externo verificado para {symbol}: {retained.get('id')} (se conserva)"
+    )
+    return True
+
+
+def _cancel_superseded_stops_after_replacement(
+    bot, symbol: str, trade: dict, superseded, owned_stop_id: str, guard=None
+) -> None:
+    """Cancel every superseded stop only after a validated replacement exists.
+
+    ``owned_stop_id`` is the stop recorded before the repair: the shared
+    ``_ensure_hard_sl_attached`` path already cancels it once the replacement ACK
+    is accepted, so cancelling it here too would only hit a gone order.
+    """
+    replacement_id = str(trade.get("sl_exchange_order_id") or "")
+    if not replacement_id or str(trade.get("status") or "") != "OPEN":
+        return
+    if guard is not None and not guard("antes de cancelar los stops superseded"):
+        return
+    if replacement_id in {str(order.get("id") or "") for order in superseded}:
+        # No validated replacement: the weaker stop stays as partial protection.
+        return
+    cancel_superseded_adoption_stops(
+        bot,
+        symbol,
+        [
+            order
+            for order in superseded
+            if str(order.get("id") or "") != str(owned_stop_id or "")
+        ],
+        replacement_id,
+    )
+
+
+def _adoption_window_open(
+    bot, trade_key: str, trade: dict, *, require_open: bool = True
+) -> bool:
+    """Whether the captured adoption is still the live OPEN record.
+
+    Section D runs outside ``bot.lock``; a ``close_trade`` in between deletes the
+    row. Acting on the captured dict would place an orphan HARD SL and re-save the
+    deleted trade as OPEN (next sync: LOCAL_TRADE_MISSING_BUT_PROTECTION_EXISTS).
+
+    ``require_open=False`` keeps only the identity half, for shared writers whose
+    trade may legitimately persist from a non-OPEN repair state.
+    """
+    if bot.active_trades.get(trade_key) is not trade:
+        return False
+    if not require_open:
+        return True
+    return str(trade.get("status") or "").upper() == "OPEN"
+
+
+def _adoption_boundary_open(
+    bot, trade_key: str, symbol: str, trade: dict, boundary: str
+) -> bool:
+    """Re-validate the adoption window at ONE network/write boundary (section D).
+
+    The window is checked again at every boundary, never once at the start: the
+    close can complete during any exchange read that precedes a write. Stopping
+    here leaves no placed stop, no cancellation and no re-save of the deleted row.
+    """
+    if _adoption_window_open(bot, trade_key, trade):
+        return True
+    bot.log(
+        f"↩️ Adopción {symbol}: trade cerrado {boundary}; sin protección "
+        "ni re-escritura del registro eliminado."
+    )
+    return False
+
+
+def _adopt_trade_protection(
+    bot, trade_key: str, symbol: str, trade: dict, info: dict, plan
+):
+    """Attach/retain the adopted trade's HARD SL outside ``bot.lock``.
+
+    Retention is decided by the trigger level (shared classifier, S2), so a
+    tighter external stop is never replaced because of its clientOrderId. A
+    genuinely weaker stop is recorded as the known SL so the shared repair path
+    places and validates the replacement FIRST; every superseded stop is
+    cancelled only after that ACK is accepted.
+    """
+
+    def _window(boundary: str) -> bool:
+        return _adoption_boundary_open(bot, trade_key, symbol, trade, boundary)
+
+    retained = None
+    superseded = []
+    owned_stop_id = ""
+    if plan is not None:
+        classification = _classify_adopted_stops(
+            bot, symbol, trade, info, guard=_window
+        )
+        if classification is _ADOPTION_WINDOW_CLOSED:
+            return
+        if classification is not _HARD_SL_ORDER_LOOKUP_FAILED:
+            retained, superseded = classification
+            if superseded:
+                owned_stop_id = str(superseded[0].get("id") or "")
+                if owned_stop_id:
+                    trade["sl_exchange_order_id"] = owned_stop_id
+    if retained is not None:
+        if not _adopt_retained_hard_sl(
+            bot, trade_key, symbol, trade, retained, guard=_window
+        ):
+            return
+    else:
+        _ensure_hard_sl_attached(
+            bot, symbol, trade, info, guard=_window, trade_key=trade_key
+        )
+        _cancel_superseded_stops_after_replacement(
+            bot, symbol, trade, superseded, owned_stop_id, guard=_window
+        )
+    if plan is None or not plan.get("over_budget"):
+        return
+    # Report the over-budget adoption even after a fail-safe close: the event
+    # documents the budget context, not only the surviving protection. A trade
+    # closed (or replaced) while section D ran has no adoption left to report.
+    adopted = bot.active_trades.get(trade_key)
+    if adopted is not trade:
+        return
+    protection_verified = bool(
+        (adopted or {}).get("sl_exchange_order_id")
+        if isinstance(adopted, dict)
+        else False
+    )
+    halt_adoption_risk_budget(
+        bot,
+        symbol,
+        adoption_risk_budget_details(
+            plan,
+            symbol=symbol,
+            side=str(trade.get("side") or ""),
+            entry=float(trade.get("entry") or 0.0),
+            amount=float(trade.get("amount") or 0.0),
+            protection_verified=protection_verified,
+            source="wallet_sync",
+        ),
+        append_event_fn=append_execution_event,
+    )
+
+
 def sync_wallet(bot):
     if bool(getattr(Config, "PAPER_MODE", True)):
         return
@@ -716,6 +1002,7 @@ def sync_wallet(bot):
             bot.balance = current_balance
 
         emergency_closed_symbols = set()
+        adoptions_to_process = []
 
         # A. ACTUALIZACIÓN DE PRECIOS REALES (Corrige el PnL) + HARD SL repair.
         # Network-heavy work (_ensure_hard_sl_attached, _manage_partial_fill_trade)
@@ -754,7 +1041,9 @@ def sync_wallet(bot):
                     )
 
         for trade_key, symbol, trade, info in trades_to_process:
-            emergency_closed = _ensure_hard_sl_attached(bot, symbol, trade, info)
+            emergency_closed = _ensure_hard_sl_attached(
+                bot, symbol, trade, info, trade_key=trade_key
+            )
             _manage_partial_fill_trade(bot, symbol, trade, info)
             if emergency_closed:
                 emergency_closed_symbols.add(trade_key)
@@ -820,70 +1109,96 @@ def sync_wallet(bot):
                     with bot.db_lock:
                         bot.brain.delete_active_trade_state(trade_key)
 
-            # C. ADOPTAR trades nuevos (Si abres algo manual en Binance)
+            # C. ADOPTAR trades nuevos (Si abres algo manual en Binance).
+            # El stop se deriva del presupuesto combinado de riesgo (S2); la
+            # proteccion se coloca fuera de bot.lock (post-loop).
             for trade_key, info in real_active_on_binance.items():
                 symbol = info["symbol"]
                 if trade_key in emergency_closed_symbols:
                     continue
-                if trade_key not in bot.active_trades:
-                    bot.log(
-                        f"📥 CARTERA: Detectado nuevo trade en Binance: {symbol}. Sincronizando..."
-                    )
-                    base = symbol.split("/")[0]
-                    sector = next(
-                        (
-                            key
-                            for key, values in Config.SECTORS.items()
-                            if any(item.lower() in base.lower() for item in values)
-                        ),
-                        "OTHE",
-                    )
+                if trade_key in bot.active_trades:
+                    continue
+                bot.log(
+                    f"📥 CARTERA: Detectado nuevo trade en Binance: {symbol}. Sincronizando..."
+                )
+                base = symbol.split("/")[0]
+                sector = next(
+                    (
+                        key
+                        for key, values in Config.SECTORS.items()
+                        if any(item.lower() in base.lower() for item in values)
+                    ),
+                    "OTHE",
+                )
+                risk_plan = plan_adoption_stop(
+                    entry=info["entry"],
+                    amount=info["amount"],
+                    side=info["side"],
+                    balance=float(getattr(bot, "balance", 0.0) or 0.0),
+                    risk_fraction=getattr(Config, "RISK_PER_TRADE_PCT", 0.0),
+                    price_tick=_price_tick(bot, symbol),
+                )
+                if risk_plan is not None:
+                    sl = risk_plan["target_stop"]
+                else:
+                    # Unbounded inputs keep the legacy fail-safe stop (S3).
                     sl = (
                         info["entry"] * 0.95
                         if info["side"] == "BUY"
                         else info["entry"] * 1.05
                     )
 
-                    # Generate stable client order IDs for this adopted position
-                    entry_coid, sl_coid, _tp_coid = generate_order_ids(
-                        symbol, info["side"], utc_now().timestamp(), "wallet-sync"
-                    )
+                # Generate stable client order IDs for this adopted position
+                entry_coid, sl_coid, _tp_coid = generate_order_ids(
+                    symbol, info["side"], utc_now().timestamp(), "wallet-sync"
+                )
 
-                    bot.active_trades[trade_key] = {
-                        "trade_key": trade_key,
-                        "symbol": symbol,
-                        "side": info["side"],
-                        "entry": info["entry"],
-                        "amount": info["amount"],
-                        "size_usd": info["entry"] * info["amount"],
-                        "open_time": datetime.now(),
-                        "pnl": 0.0,
-                        "is_shadow": False,
-                        "simulated_real": False,
-                        "sector": sector,
-                        "sl": sl,
-                        "tp": 0.0,
-                        "trailing_active": False,
-                        "early_be_armed": False,
-                        "mae_price": info["entry"],
-                        "mfe_price": info["entry"],
-                        "market_snapshot": {
-                            "prob_final": 99.0,
-                            "votos": {"G": 99.0},
-                            "is_adopted": True,
-                        },
-                        "status": "OPEN",
-                        "entry_client_order_id": entry_coid,
-                        "sl_client_order_id": sl_coid,
-                        "sl_exchange_order_id": None,
-                    }
-                    with bot.db_lock:
-                        bot.brain.save_active_trade_state(
-                            trade_key, bot.active_trades[trade_key]
-                        )
-                    _ensure_hard_sl_attached(
-                        bot, symbol, bot.active_trades[trade_key], info
-                    )
+                adopted_trade = {
+                    "trade_key": trade_key,
+                    "symbol": symbol,
+                    "side": info["side"],
+                    "entry": info["entry"],
+                    "amount": info["amount"],
+                    "size_usd": info["entry"] * info["amount"],
+                    "open_time": datetime.now(),
+                    "pnl": 0.0,
+                    "is_shadow": False,
+                    "simulated_real": False,
+                    "sector": sector,
+                    "sl": sl,
+                    "tp": 0.0,
+                    "trailing_active": False,
+                    "early_be_armed": False,
+                    "mae_price": info["entry"],
+                    "mfe_price": info["entry"],
+                    "market_snapshot": {
+                        "prob_final": 99.0,
+                        "votos": {"G": 99.0},
+                        "is_adopted": True,
+                    },
+                    "status": "OPEN",
+                    "entry_client_order_id": entry_coid,
+                    "sl_client_order_id": sl_coid,
+                    "sl_exchange_order_id": None,
+                }
+                if risk_plan is not None and risk_plan["over_budget"]:
+                    adopted_trade["adoption_risk_budget_exceeded"] = True
+                bot.active_trades[trade_key] = adopted_trade
+                with bot.db_lock:
+                    bot.brain.save_active_trade_state(trade_key, adopted_trade)
+                adoptions_to_process.append(
+                    (trade_key, symbol, adopted_trade, info, risk_plan)
+                )
+
+        # D. PROTEGER las adopciones fuera de bot.lock (red + colocacion).
+        # La ventana se re-valida en CADA frontera de red/escritura: el cierre
+        # puede completarse en cualquier lectura previa a una escritura.
+        for trade_key, symbol, trade, info, risk_plan in adoptions_to_process:
+            if not _adoption_boundary_open(
+                bot, trade_key, symbol, trade, "entre C y D"
+            ):
+                continue
+            _adopt_trade_protection(bot, trade_key, symbol, trade, info, risk_plan)
     except Exception as error:
         bot.log(f"⚠️ Error Sync: {error}")
         if not Config.PAPER_MODE:

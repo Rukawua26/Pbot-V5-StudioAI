@@ -34,6 +34,15 @@ Keep each behavior in its own tested and independently verified work-unit commit
   aislamiento de las pruebas: evitar que importen configuración privada y contener
   red/escrituras". Validate an offline runner before resuming T2/T3. Preserve S5; do not retry
   the blocked T1/T11 independent verification as part of this prerequisite.
+- S8: User: "vamos hacer lo del bot lo demas lo dejamos por fuera por ahora" (L15), then
+  selected "T2 + T3 + R8: tope de riesgo en REAL (recomendado)". R8 (min-notional can force a
+  REAL position whose risk exceeds the per-trade risk percentage; origin
+  `odd/tasks/runtime-safety-full.md`) joins this feature as the minimum-order side of S4. When the
+  exchange minimum notional would force a REAL position whose nominal risk exceeds the same
+  combined budget as S4, min(balance * configured risk percentage, enabled USD ceiling), the entry
+  must be vetoed (fail closed); never size up past the budget. Invalid financial inputs also fail
+  closed. Preserve PAPER/SHADOW behavior (including their min-notional sizing) with explicit
+  regressions. S5/S6 apply unchanged.
 
 ## Tasks
 - T0: S1-S6, route parent + two read-only judges, commit: pending - DONE: both assessments
@@ -45,16 +54,57 @@ Keep each behavior in its own tested and independently verified work-unit commit
   Recovery is phased: A pure validator with bounded tests, then B caller integration and
   deterministic emergency-retention fixtures. Neither phase alone completes T1.
   Risk: item 2 (execution guards), item 3 (shared protection contracts).
-- T2: S2/S3/S5/S6, route bounded worker + independent verifier, commit: pending - BLOCKED:
-  read-only map complete; no implementation or RED/GREEN. Worker lacks a background runner
-  and cannot safely import runtime configuration with the current test invocation.
-  Requires a validated offline isolated runner before implementation can resume.
+- T2: S2/S3/S5/S6, route bounded worker + independent verifier, commit: pending - DONE
+  (implementation + local green + verifier defects corrected; independent verification
+  re-run and commit pending): the runner prerequisite is satisfied by commit 4ac9a24 (T4).
+  Implemented in L19: both adoption paths bound their protective stop with
+  `combined_risk_budget_usd`, retain stronger verified stops, replace weaker ones
+  create-validate-cancel, and keep protection + HALT (`ADOPTION_RISK_BUDGET_EXCEEDED`) when
+  the exposure cannot fit the budget. Preservation suites green, including
+  tests.test_reconciliation after the parent-approved fixture update recorded in L20.
+  History of the former block: worker lacked a background runner and could not
+  safely import runtime configuration with the then-current test invocation; resolved via the
+  validated offline isolated runner.
+  Independent verification then found three blocking defects (L22): the wallet path cancelled
+  a more protective external stop because retention used order identity instead of the trigger
+  level; section D acted on a stale captured trade after leaving `bot.lock`; and a mypy error
+  regressed the CI gate. All three are fixed with RED-first tests, and coverage gaps 4-8 are
+  closed by durable tests. Local gates green (168 focused tests, mypy RC0, ruff RC0,
+  check_no_silent_pass OK); independent verification of this correction is still pending.
+  Second independent verification confirmed two of the three defects closed and found the B2
+  guard one-shot: section D re-validated once, then `_classify_adopted_stops` (exchange read)
+  and `_ensure_hard_sl_attached`/`place_hard_sl` ran network work, so a `close_trade` during
+  that read still produced `[('place', 99.5), ('cancel','sl-weak')]` and 3 saves with the row
+  deleted. It also found one new test non-isolating: reverting the multi-stop cancel to `[:1]`
+  left it green. Both are now corrected in L23 (guard at every boundary + 3-stop test).
+  Fourth independent verification closed the L23 concerns and left exactly one residual
+  (L24): the CPU-only gap between the post-place `_adoption_boundary_open` check and its
+  `bot.db_lock` save still re-wrote a trade closed in that gap as OPEN while
+  `active_trades` no longer held it (same class: resurrected OPEN row + orphan
+  reduce-only stop). Corrected in L24: that save alone now re-checks identity/OPEN and
+  writes inside ONE `bot.lock` acquisition with `bot.db_lock` nested (ascending order,
+  no network in either lock), and the verifier's durable
+  `tests/test_adoption_guard_boundaries.py` landed with its 5 tests, 7 boundary names and
+  expected call sequences unchanged (parent decision: the gates win over the verifier's
+  literal whitespace, so only formatting/lint shape was normalized). Focused suites, mypy,
+  `ruff check`, `ruff format --check` and `check_no_silent_pass.py` are all green.
+  Independent verification of this correction is still pending.
   Risk: item 2 (execution guards), item 3 (wallet/bootstrap protection contracts).
-- T3: S4/S5/S6, route bounded worker + independent verifier, commit: pending - PENDING:
-  enforce combined risk budget on final REAL sizing including overrides.
+- T3: S4/S8/S5/S6, route bounded worker + independent verifier, commit: pending - IN PROGRESS:
+  enforce combined risk budget on final REAL sizing including overrides. Now also covers S8 (R8,
+  merged in L17): the min-notional path must veto instead of sizing past the budget, since both
+  enforce the same final-budget veto at entry; PAPER/SHADOW regressions required.
+  Implemented (L18): RED 13 failures + 5 errors of 14 new tests, GREEN 14/14 RC0; shared suites
+  green. The stale fixture in tests.test_advanced_runtime_flows (partial-fill test) was fixed with
+  parent approval: RISK_PER_TRADE_PCT pinned 0.012, sizing 10 -> 5 units ($5 risk vs $6 budget),
+  filled 4 -> 2, remaining 6 -> 3 (40% fill ratio kept); 11 tests RC0. Independent verification
+  and commit pending.
   Risk: item 2 (risk guards), item 3 (shared entry behavior).
 
-- T4: S5/S7, route bounded worker + independent verifier, commit: pending - IN PROGRESS:
+- T4: S5/S7, route bounded worker + independent verifier, commit: 4ac9a24 - DONE (runner
+  committed as 4ac9a24 "test(isolation): confine offline checks to public sources and scratch";
+  later fix 2fb7dad tolerates unstaged deletions; the .env.example QA baseline exception of L14
+  stays as recorded history). Prior status text follows as history - IN PROGRESS:
   runner implemented; 8 containment tests green, independent S5/S7 PASS, application smoke
   3/3 RC0 under current manifest. QA strict remains RC1 for pre-existing tracked .env.example;
   user authorized this exact baseline exception for local T4 commit/native review, not gate changes.
@@ -63,6 +113,203 @@ Keep each behavior in its own tested and independently verified work-unit commit
   Risk: item 2 (filesystem/network containment), item 5 (test execution environment).
 
 ## Log
+- L24: T2 fourth-pass residual closed (post-place guard-to-save gap) + verifier durable file.
+  Root cause: `core/bot_wallet_sync.py` re-validated the adoption window with
+  `_adoption_boundary_open` right after `place_hard_sl` returned, then validated the ACK and
+  saved under `bot.db_lock` outside any `bot.lock`. The gap holds CPU-only work, but a
+  `close_trade` completing there (delete under `bot.lock`, then `delete_active_trade_state`
+  under `bot.db_lock`) was followed by a save that re-wrote the deleted row as OPEN while
+  `active_trades` no longer held it: resurrected LOCAL row plus an orphan reduce-only stop on
+  the next sync (`LOCAL_TRADE_MISSING_BUT_PROTECTION_EXISTS`). Fix: new
+  `_save_post_place_sl_if_window_open` performs the identity re-check and the write inside ONE
+  `bot.lock` acquisition with `bot.db_lock` nested (ascending order, no network in either
+  lock), so a pop that happens before the check skips the write and logs the same
+  "trade cerrado durante la colocación del HARD SL" message, while a pop after the check forces
+  the close's own DB delete to remove the row we just wrote. The OPEN half of the window stays
+  scoped to the adoption path (`require_open=guard is not None`): the shared section-A repair
+  path must still persist a successful retry from `HARD_SL_UNPROTECTED`, and identity alone is
+  what excludes a closed trade. Section-A repair flow, the other saves and every boundary are
+  otherwise untouched (`_adoption_window_open` gained only the keyword). RED-first test
+  `test_close_trade_after_post_place_guard_is_not_resurrected`
+  (`tests/test_adoption_risk_budget.py`) patches `_adoption_boundary_open` so the close lands
+  after the guard returns True and before the save: on the old code the probe recorded 3 saves
+  (`['BTC/USDT','BTC/USDT','BTC/USDT']`, the last carrying `sl_exchange_order_id='sl-new'`) and
+  a `cancel_order('sl-weak')`; GREEN after the fix records the 2 pre-place saves only, no
+  `sl-new`, no cancel, one `delete_active_trade_state`, and the close log. Verifier's durable
+  `tests/test_adoption_guard_boundaries.py` landed verbatim and passes 5/5 (happy path with all
+  seven boundaries, retained-stop adoption, cancel-after-validated-place, close-after-place,
+  close at each boundary) with no assertion adjusted; its content kept 5 tests, the same 7
+  boundary strings and the same expected call sequences, and the parent then decided the project
+  gates win over literal whitespace, so `ruff format` plus its E701/E702 split were applied to
+  that file (formatting shape only, no test dropped or weakened). Verification: 7 required
+  suites green (tests.test_adoption_guard_boundaries 5, tests.test_adoption_risk_budget 27,
+  tests.test_wallet_sync_sl_recovery 31, tests.test_reconciliation 42,
+  tests.test_shadow_wallet_runtime 13, tests.test_execution_safety 38,
+  tests.test_real_final_risk_budget 20 = 176 tests, rc=0); mypy gate
+  (core/config core/types.py core/bot_facade.py core/execution_adapters.py) RC0;
+  `ruff check core/ tests/ tools/` rc=0; `ruff format --check core/ tests/` rc=0 (304 files);
+  `tools/check_no_silent_pass.py` OK.
+  Risk: item 2 (execution guards), item 3 (wallet/bootstrap protection contracts).
+- L23: T2 second-pass verifier defects corrected (B2 one-shot guard + non-isolating test).
+  B2 root cause: `core/bot_wallet_sync.py` re-validated the captured adoption once at section D
+  entry, then performed `fetch_open_orders` inside `_classify_adopted_stops` and the whole
+  `_ensure_hard_sl_attached` network/placement path before writing; a `close_trade` completing
+  during that read still placed an orphan `HARD SL`, cancelled the stale stop and re-saved the
+  deleted row as OPEN (3 saves), which later surfaces as
+  `LOCAL_TRADE_MISSING_BUT_PROTECTION_EXISTS` HALT. Fix: one helper `_adoption_boundary_open`
+  wraps `_adoption_window_open` with the boundary log, and it is consumed as an optional
+  `guard(boundary) -> bool` at EVERY network/write boundary: section D entry, before and after
+  the `_classify_adopted_stops` exchange read (returns the `_ADOPTION_WINDOW_CLOSED` sentinel),
+  before each of the five `_ensure_hard_sl_attached` boundaries (registered-SL verification,
+  stale-book read, repair clientOrderId reservation, replacement lookup, existing-SL adoption),
+  before `place_hard_sl` and again right after it returns (a close in flight skips the save and
+  both failure branches), before `_adopt_retained_hard_sl`'s save and before the superseded
+  cancels. The guard is never active outside the adoption path (`guard=None` keeps the shared
+  section A repair path byte-identical) and no lock is acquired across network calls: only
+  `bot.db_lock` around the writes, as before. The over-budget report keeps its existing
+  semantics (still emitted after a fail-safe status change) and is skipped only when the record
+  is gone/replaced (`bot.active_trades.get(trade_key) is not trade`). New tests:
+  `test_close_trade_during_section_d_network_read_places_nothing` (exact verifier fixture:
+  `_stop_order("sl-weak",...)` at 96.0, first `fetch_open_orders` pops the trade and calls
+  `delete_active_trade_state`, then returns the order) and
+  `test_status_change_during_section_d_network_read_stops_write` (same boundary, STATUS variant:
+  record still present but moved out of OPEN). RED observed before the fix: both failed with
+  `[('place', 99.5), ('cancel','sl-weak')]`, and a probe of the same flow showed 3
+  `save_active_trade_state` calls, all with status OPEN, while `active_trades` was already empty
+  (row resurrected). GREEN after: tests.test_adoption_risk_budget 26/26 RC0. Non-isolating test
+  fixed: `test_all_superseded_stops_cancelled_after_validated_place` now uses three weak stops
+  (`sl-weak-a` 96.0, `sl-weak-b` 95.0, `sl-weak-c` 94.0), asserts `calls[0] == ("place", 99.5)`,
+  `sorted(calls[1:])` equals the three cancels, `cancel_order.call_count == 3` and
+  `sl_exchange_order_id == "sl-new"`; the 2-stop version stayed green with the cancel loop
+  reverted to `[:1]` because the repair path already cancels the owned stop. Isolation proof:
+  the same test run against a scratch copy of `core/reconciliation.py` with
+  `for order in (superseded_stops or [])[:1]:` FAILS with `sl-weak-c` uncancelled
+  (`[('cancel','sl-weak-a'),('cancel','sl-weak-b')]` != the three cancels). Verification:
+  tests.test_adoption_risk_budget 26 OK rc=0, tests.test_reconciliation 42 OK rc=0,
+  tests.test_wallet_sync_sl_recovery 31 OK rc=0, tests.test_shadow_wallet_runtime 13 OK rc=0,
+  tests.test_execution_safety 38 OK rc=0, tests.test_real_final_risk_budget 20 OK rc=0
+  (170 total, rc=0); mypy gate (core/config core/types.py core/bot_facade.py
+  core/execution_adapters.py) RC0 plus `core/bot_wallet_sync.py` RC0; ruff check core/ tests/
+  tools/ RC0; ruff format --check core/ tests/ RC0; tools/check_no_silent_pass.py OK. Full suite
+  left to the parent. Preventive rule recorded in `docs/engineering/memoria-tecnica.md`: a
+  post-lock adoption re-validates at every network/write boundary, not once.
+  Risk: item 2 (execution guards), item 3 (wallet/bootstrap protection contracts).
+- L22: T2 verifier defects corrected (3 blockers + coverage 4-8). B1 root cause:
+  `core/bot_wallet_sync.py:631-655` `_find_superseded_hard_sl_order` decided retention through
+  `_hard_sl_order_covers_trade` (`core/bot_wallet_sync.py:69`, client-id mismatch at 87-91), so
+  an external stop tighter than the budget stop but carrying a `clientOrderId` was superseded,
+  replaced and then cancelled; bootstrap already used the trigger level. Fix: the shared
+  bootstrap classifier `_classify_orphan_stops`/`_cancel_superseded_orphan_stops` is now public
+  (`classify_adoption_stops`/`cancel_superseded_adoption_stops`, `core/reconciliation.py:147`
+  and :355) and the wallet uses it through `_classify_adopted_stops`
+  (`core/bot_wallet_sync.py:633`); an adequate stop is retained with `_adopt_retained_hard_sl`
+  (:670, records id + clientOrderId, places/cancels nothing) and every weaker stop is cancelled
+  only after the validated replacement (`_cancel_superseded_stops_after_replacement`, :692).
+  B2 root cause: section D (`core/bot_wallet_sync.py:1066`) iterated the captured dicts with no
+  re-validation, so a `close_trade` between C and D could place a HARD SL and re-save the
+  deleted row as OPEN. Fix: `_adoption_window_open` (:719) requires
+  `bot.active_trades.get(trade_key) is trade` and status OPEN before any network/DB write.
+  B3 root cause: `core/trade_entry.py:1113` called `float(risk_fraction)` on `Any | None`.
+  Fix: narrow once with `_optional_positive_finite_float` and return the same
+  `REAL_RISK_INPUT_INVALID` veto when it is None (:1107-1112); no blanket ignore.
+  RED observed before the fixes: tests.test_adoption_risk_budget 5 failures (wallet
+  clientOrderId retention: `[('place', 99.5), ('cancel','sl-manual')]`; two weak stops: only
+  `sl-weak-a` cancelled; close_trade window: `[('place', 99.5)]` and a second DB save; status
+  no longer OPEN: `[('place', 99.5)]`) and mypy 1 error. GREEN after: 24/24 RC0. Coverage:
+  (4) trigger-level retention with clientOrderId pinned in BOTH WalletAdoptionRiskBudgetTest and
+  BootstrapAdoptionRiskBudgetTest; (5) closed-trade window plus the status variant; (6) two
+  weak stops both cancelled once after one validated place; (7) `_compute_orphan_sl` percentage
+  branch stays reachable and observable through bootstrap with the ticker failing: percentage
+  1% (99.0) tighter than the budget stop (97.5) is adopted, and the 2% fallback (98.0) looser
+  than the budget stop (99.8) is capped by it; (8) `plan_adoption_stop` at-budget equality is
+  not over budget while one tick over is. Mixed-config advisory: PAPER_MODE=True with a
+  real-capable adapter moving the adopted stop 98.0 -> 99.8 is acceptable and needs no guard -
+  the new value is TIGHTER (more protective) and inside the combined budget, the old 98.0 was
+  the unbounded legacy candidate that S2 forbids, `plan_adoption_stop` never loosens an
+  existing candidate (it only tightens via `preferred_stop`), and unbounded balance inputs still
+  fall back to the legacy stop. Verification: tests.test_adoption_risk_budget 24 OK rc=0,
+  tests.test_reconciliation 42 OK rc=0, tests.test_wallet_sync_sl_recovery 31 OK rc=0,
+  tests.test_shadow_wallet_runtime 13 OK rc=0, tests.test_execution_safety 38 OK rc=0,
+  tests.test_real_final_risk_budget 20 OK rc=0 (168 total, rc=0); mypy gate
+  (core/config core/types.py core/bot_facade.py core/execution_adapters.py) RC0;
+  ruff check core/ tests/ tools/ RC0; ruff format --check core/ tests/ RC0;
+  tools/check_no_silent_pass.py OK. Full suite left to the parent.
+- L20: Parent approved (option 1) updating ONLY the three stale adoption fixtures in
+  tests/test_reconciliation.py, on condition each keeps testing its original behaviour and pins
+  Config.RISK_PER_TRADE_PCT/MAX_RISK_USD. Edits: (a) ReconciliationTest.
+  test_adopts_exchange_orphan_reusing_existing_stop now uses an existing trigger of 2998.0,
+  tighter than the budget stop 2997.6, so it still proves RETENTION (existing stop id/client id
+  reused, `place_hard_sl` never called) - not repurposed as a supersede test; (b)
+  OrphanAdoptionTest.test_orphan_adopted_with_dynamic_sl expects the derived budget stop
+  (3000 - min(100 * RISK_PER_TRADE_PCT, MAX_RISK_USD) / 0.5 = 2997.6) and asserts that derived
+  value, so it still tests the dynamic/derived stop, not a literal +/-5%; (c)
+  OrphanAdoptionTest.test_orphan_fallback_to_fixed_percentage_when_ticker_fails keeps its name
+  and ticker-failure branch, with a one-line comment that the fallback now derives from the
+  budget, and expects 2997.6. Note recorded honestly: the old "fixed percentage" expectation
+  (3000 * 0.98 = 2940) described pre-S2 behaviour; the ATR candidate (2941) is still computed
+  as the preferred tighter stop but the budget caps it. All three pin RISK_PER_TRADE_PCT 0.012
+  and MAX_RISK_USD 2.0, so they no longer depend on local config. Verification: tests.
+  test_reconciliation 42 OK rc=0, tests.test_adoption_risk_budget 16 OK rc=0,
+  tests.test_wallet_sync_sl_recovery 31 OK rc=0, tests.test_shadow_wallet_runtime 13 OK rc=0,
+  tests.test_execution_safety 38 OK rc=0; ruff check and format --check rc=0 on the four touched
+  Python files; tools/check_no_silent_pass.py OK. T2 preservation suite is green; independent
+  verification and commit still pending.
+- L19: T2 worker implemented budget-bounded adoption (S2/S3, under S5/S6). Sites before:
+  core/bot_wallet_sync.py:823-886 (literal +/-5% stop at 841-845, `_ensure_hard_sl_attached`
+  called inside `bot.lock`) and core/reconciliation.py:439-620 (`_compute_orphan_sl` ATR/percentage
+  stop at 486, `_find_existing_orphan_stop` at 523, placement at 561). After: wallet adoption
+  stays in section C but only builds/persists the record (core/bot_wallet_sync.py:897-975) and
+  protects outside the lock via `_adopt_trade_protection`
+  (core/bot_wallet_sync.py:658-700, called at 980); bootstrap adoption is
+  core/reconciliation.py:666-908. Shared helpers in core/reconciliation.py: `plan_adoption_stop`
+  (budget stop from `combined_risk_budget_usd`, one-tick floor, `required_stop`/`achievable_stop`/
+  `over_budget`, `None` for unusable inputs), `adoption_risk_budget_details`,
+  `halt_adoption_risk_budget` (HALT + event `ADOPTION_RISK_BUDGET_EXCEEDED` + manual review),
+  `_classify_orphan_stops` (replaces `_find_existing_orphan_stop`; retained vs superseded),
+  `_cancel_superseded_orphan_stops` (create -> validate -> cancel) and `_adoption_risk_balance`.
+  Wallet records the superseded stop id so the existing repair path places+validates first and
+  cancels after. RED (16 new tests in tests/test_adoption_risk_budget.py): 9 failures of 15 then
+  (over-budget HALT, budget stop x2, supersede order x2, wallet fail-safe assertion); the
+  already-green ones were the retention, bootstrap fail-safe, invalid-replacement and PAPER/SHADOW
+  regressions. GREEN: 16/16 RC0. Preservation RC0: test_wallet_sync_sl_recovery 31,
+  test_shadow_wallet_runtime 13, test_execution_safety 38, test_recovery_drill 2,
+  test_hard_sl_priority 6, test_chaos_matrix 2, integration testnet SL-repair 2 skipped (opt-in).
+  tests.test_reconciliation 42 tests: 3 stale fixtures fail and need a parent decision because the
+  file is outside T2's allowed edit surface - test_orphan_adopted_with_dynamic_sl (2997.6 budget
+  stop vs 2941 ATR), test_orphan_fallback_to_fixed_percentage_when_ticker_fails (2997.6 vs 2940) and
+  test_adopts_exchange_orphan_reusing_existing_stop (existing 2945 is now weaker than the budget
+  stop, so it is replaced instead of retained). Ruff check/format RC0 on the three touched Python
+  files; tools/check_no_silent_pass.py OK. RESOLVED in L20: parent approved updating only those
+  three fixtures; tests.test_reconciliation is now 42/42 OK rc=0 and every T2 preservation suite
+  is green. Independent verification and commit pending.
+- L18: T3 worker implemented the final REAL budget veto. New `combined_risk_budget_usd` in
+  core/risk_engine.py (pure min(balance*pct, enabled MAX_RISK_USD)); `calculate_position_size_by_stop`
+  now calls it (same arithmetic). core/trade_entry.py: REAL-only (`not is_shadow and not PAPER_MODE`)
+  fail-closed `REAL_RISK_INPUT_INVALID` (balance None/non-finite before the balance*leverage line,
+  price after the ticker refresh, stop/stop distance/amount after sizing and multipliers, before any
+  pending intent) and `FINAL_RISK_BUDGET_EXCEEDED` + event `REAL_RISK_BUDGET_VETO` after the existing
+  FINAL_RISK_TOO_HIGH guard (relative slack 1e-9 for float rounding only). Zero/negative balance
+  keeps `INSUFFICIENT_BALANCE_MIN_NOTIONAL`; amount <= 0 keeps `SIZE_ERROR`. Similarity search order,
+  PAPER/SHADOW paths and config keys untouched. RED (14 new tests in
+  tests/test_real_final_risk_budget.py): 13 failures + 5 errors, preserved tests already green.
+  GREEN: 14 tests OK. Shared suites OK: risk_engine_methods 20, risk_position_sizing 10,
+  risk_policy 16, ttf_entry_guardrails 26, execute_order_coverage 62, runtime_safety_regressions 9,
+  risk_sizing_properties 2, execution_and_update 10, graceful_shutdown 3, regression_flows 20.
+  RESOLVED (parent-approved fixture edit, see T3 line): tests.test_advanced_runtime_flows.test_execute_order_tracks_partial_fill_state (REAL, balance
+  500, stubbed sizing risk $10, MAX_RISK_USD pinned 20) now returns FINAL_RISK_BUDGET_EXCEEDED
+  because the budget is min(500*1.2%, 20) = $6; the fixture is oversized for the new rule and lives
+  outside T3's allowed edit surface. It needs a parent-approved fixture edit, not a code change.
+- L17: R8 merged into this feature as S8 and covered by T3: R8 is the same invariant as S4/T3
+  seen from the minimum-order side (min-notional forcing REAL risk above the combined budget).
+  `odd/tasks/runtime-safety-full.md` R8 line now points here; no other line there changed.
+- L16: Runner prerequisite satisfied: commit 4ac9a24 ("test(isolation): confine offline checks
+  to public sources and scratch") adds scripts/run_offline_isolated.py and
+  tests/test_offline_isolated_runner.py; fix 2fb7dad tolerates unstaged deletions. The full unit
+  suite (1732 tests) has run repeatedly in this environment with SNIPER_DISABLE_FILE_TELEMETRY=1.
+  T4 is DONE and T2 is unblocked (BLOCKED -> PENDING). Pre-existing L14 baseline exception kept.
+- L15: User said, verbatim: "vamos hacer lo del bot lo demas lo dejamos por fuera por ahora" and
+  then selected, verbatim: "T2 + T3 + R8: tope de riesgo en REAL (recomendado)". Scope for the
+  next implementation: T2, T3 and R8 (as S8); other work stays out for now. No code changed here.
 - L14: User selected "Autorizar excepción acotada para T4" (allow_t4_baseline_exception):
   "Continuar con commit local y revisión nativa solo del runner; conservar explícitamente el
   QA RC1 por ese archivo preexistente. Sin cambiar el gate, publicar ni tocar T11."
@@ -185,3 +432,11 @@ Keep each behavior in its own tested and independently verified work-unit commit
 - L10: Full suite job-9 green: 1593 tests, 333.997s, OK (skipped=4); contracts RC0, smoke RC0,
   chaos RC0 (8 scenarios) and recovery RC0 (within target). T1 candidate remains uncommitted;
   independent verification, native review consent and commit still required.
+- L21: Verifier gap closed (non-finite notional, defense-in-depth): the final REAL
+  `_real_invalid_inputs` call now also validates `notional=calculated_position_size`, so a
+  defective sizing engine returning a finite amount with a NaN/inf notional is vetoed with
+  `REAL_RISK_INPUT_INVALID` (site final, invalid_fields ["notional"]) instead of placing an
+  order. New test `test_real_non_finite_notional_fails_closed`: RED 2 subtests 'OK' (order
+  placed) -> GREEN 20/20 RC0; `tests.test_advanced_runtime_flows` 11/11 RC0; a scratch revert of
+  the notional check reintroduces only that failure. Not reachable from validated inputs, so no
+  reachable REAL/PAPER/SHADOW behaviour changes.

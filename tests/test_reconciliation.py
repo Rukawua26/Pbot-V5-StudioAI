@@ -205,6 +205,8 @@ class ReconciliationTest(unittest.TestCase):
         self.assertIn("sl_client_order_id", trade)
         self.assertIn("client_order_id", bot.execution.place_hard_sl.call_args.kwargs)
 
+    @patch("core.reconciliation.Config.MAX_RISK_USD", 2.0)
+    @patch("core.reconciliation.Config.RISK_PER_TRADE_PCT", 0.012)
     def test_adopts_exchange_orphan_reusing_existing_stop(self):
         bot = SimpleNamespace()
         bot.lock = RLock()
@@ -231,8 +233,9 @@ class ReconciliationTest(unittest.TestCase):
                     "side": "SELL",
                     "reduceOnly": True,
                     "amount": 0.5,
-                    # Tighter than the adopted orphan SL (2941): valid coverage.
-                    "stopPrice": 2945.0,
+                    # Tighter than the adopted budget stop (3000 - 1.2/0.5 = 2997.6):
+                    # valid coverage, so the existing stop is retained, not replaced.
+                    "stopPrice": 2998.0,
                     "clientOrderId": "S_EXISTING",
                 }
             ],
@@ -833,7 +836,10 @@ class OrphanAdoptionTest(unittest.TestCase):
             OperationalConfig.ORPHAN_ADOPTION_MAX_SIZE_USD = original_max
 
     @patch("core.reconciliation.send_telegram_msg")
+    @patch("core.reconciliation.Config.MAX_RISK_USD", 2.0)
+    @patch("core.reconciliation.Config.RISK_PER_TRADE_PCT", 0.012)
     def test_orphan_adopted_with_dynamic_sl(self, mocked_tg):
+        from config import Config
         from core.config.operational import OperationalConfig
 
         original_min = getattr(OperationalConfig, "ORPHAN_ADOPTION_MIN_SIZE_USD", 10.0)
@@ -879,8 +885,16 @@ class OrphanAdoptionTest(unittest.TestCase):
             self.assertIn("ETH/USDT", bot.active_trades)
             trade = bot.active_trades["ETH/USDT"]
             self.assertTrue(trade.get("adopted_orphan"))
-            expected_sl = 3000 - (2950 * 0.02)
-            self.assertAlmostEqual(trade["sl"], expected_sl, places=2)
+            # S2: the adopted stop is derived from the combined risk budget
+            # min(balance * RISK_PER_TRADE_PCT, MAX_RISK_USD), capped by the ATR
+            # candidate when that one is tighter; it is not a literal +/-5%.
+            derived_sl = (
+                3000
+                - min(bot.balance * Config.RISK_PER_TRADE_PCT, Config.MAX_RISK_USD)
+                / 0.5
+            )
+            self.assertAlmostEqual(trade["sl"], derived_sl, places=2)
+            self.assertAlmostEqual(trade["sl"], 2997.6, places=2)
         finally:
             OperationalConfig.ORPHAN_ADOPTION_MIN_SIZE_USD = original_min
             OperationalConfig.ORPHAN_ADOPTION_MAX_SIZE_USD = original_max
@@ -941,7 +955,10 @@ class OrphanAdoptionTest(unittest.TestCase):
             OperationalConfig.ORPHAN_ADOPTION_MAX_SIZE_USD = original_max
 
     @patch("core.reconciliation.send_telegram_msg")
+    @patch("core.reconciliation.Config.MAX_RISK_USD", 2.0)
+    @patch("core.reconciliation.Config.RISK_PER_TRADE_PCT", 0.012)
     def test_orphan_fallback_to_fixed_percentage_when_ticker_fails(self, mocked_tg):
+        from config import Config
         from core.config.operational import OperationalConfig
 
         original_min = getattr(OperationalConfig, "ORPHAN_ADOPTION_MIN_SIZE_USD", 10.0)
@@ -986,8 +1003,15 @@ class OrphanAdoptionTest(unittest.TestCase):
 
             self.assertIn("ETH/USDT", bot.active_trades)
             trade = bot.active_trades["ETH/USDT"]
-            expected_sl = 3000 * 0.98
+            # The pre-S2 percentage fallback still runs without a ticker, but the
+            # adopted stop now derives from the combined risk budget (S2).
+            expected_sl = (
+                3000
+                - min(bot.balance * Config.RISK_PER_TRADE_PCT, Config.MAX_RISK_USD)
+                / 0.5
+            )
             self.assertAlmostEqual(trade["sl"], expected_sl, places=2)
+            self.assertAlmostEqual(trade["sl"], 2997.6, places=2)
         finally:
             OperationalConfig.ORPHAN_ADOPTION_MIN_SIZE_USD = original_min
             OperationalConfig.ORPHAN_ADOPTION_MAX_SIZE_USD = original_max
