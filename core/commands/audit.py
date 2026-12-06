@@ -3,6 +3,7 @@ from collections import Counter
 from pathlib import Path
 
 from config import Config
+from core.learning_paths import DEFAULT_DB_PATH
 from tools.notifier import send_telegram_msg
 
 
@@ -164,11 +165,7 @@ def _handle_audit_commands(bot, text: str) -> bool:
 
             from tools.data_utility_audit import analysis_summary
 
-            db_path = getattr(
-                bot.brain,
-                "_db_path",
-                "/home/miguel/Pbot-V5ARCH-DEV-main/sniper_brain.db",
-            )
+            db_path = getattr(bot.brain, "_db_path", DEFAULT_DB_PATH)
             conn = sqlite3.connect(str(db_path))
             report = analysis_summary(conn, Path(db_path))
             conn.close()

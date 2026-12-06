@@ -156,6 +156,42 @@ class CommandCoverageTest(unittest.TestCase):
         self.assertFalse(_handle_audit_commands(bot, "/nope"))
         self.assertGreaterEqual(send_msg.call_count, 6)
 
+    @patch("core.commands.audit.send_telegram_msg")
+    @patch("tools.data_utility_audit.analysis_summary", return_value={})
+    @patch("sqlite3.connect")
+    def test_audit_db_falls_back_to_default_db_path(
+        self, connect, analysis_summary, send_msg
+    ):
+        from core.commands.audit import _handle_audit_commands
+        from core.learning_paths import DEFAULT_DB_PATH
+
+        bot = self._bot()
+        self.assertFalse(hasattr(bot.brain, "_db_path"))
+        self.assertTrue(_handle_audit_commands(bot, "/audit_db"))
+        connect.assert_called_once_with(DEFAULT_DB_PATH)
+        analysis_summary.assert_called_once_with(
+            connect.return_value, Path(DEFAULT_DB_PATH)
+        )
+        connect.return_value.close.assert_called_once_with()
+        self.assertIn("AUDITORÍA DE DB", send_msg.call_args.args[0])
+
+    @patch("core.commands.audit.send_telegram_msg")
+    @patch("tools.data_utility_audit.analysis_summary", return_value={})
+    @patch("sqlite3.connect")
+    def test_audit_db_uses_brain_db_path_when_present(
+        self, connect, analysis_summary, send_msg
+    ):
+        from core.commands.audit import _handle_audit_commands
+
+        bot = self._bot()
+        bot.brain._db_path = "/tmp/custom_brain.db"
+        self.assertTrue(_handle_audit_commands(bot, "/audit_db"))
+        connect.assert_called_once_with("/tmp/custom_brain.db")
+        analysis_summary.assert_called_once_with(
+            connect.return_value, Path("/tmp/custom_brain.db")
+        )
+        self.assertIn("AUDITORÍA DE DB", send_msg.call_args.args[0])
+
     @patch("core.commands.intelligence.send_telegram_msg")
     def test_intelligence_commands_cover_common_paths(self, send_msg):
         from core.commands.intelligence import _handle_intelligence_commands

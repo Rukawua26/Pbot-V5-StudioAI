@@ -1,20 +1,13 @@
-# Architecture Snapshot
+# Architecture Notes
 
-- Root: `/home/miguel/Pbot-V5ARCH-DEV-main`
-- Files indexed: `342`
-- Python files: `287`
-- Docs files: `40`
+- Root: `/home/miguel/Pbot-V5-StudioAI`
+- Hand-maintained; no file or symbol counts are kept here because they go stale. For structure, use `git ls-files` or the machine-level index (see `../README.md`).
+- Authoritative sources: `AGENTS.md` and `docs/engineering/memoria-tecnica.md`.
 
-## High-signal files
-- `core/bot_app.py` - code, 96 symbols, 69 imports
-- `tools/learning.py` - code, 91 symbols, 16 imports
-- `core/execution_service.py` - code, 48 symbols, 13 imports
-- `tests/test_regime_hmm.py` - code, 43 symbols, 11 imports
-- `tools/shadow_stress_injector.py` - code, 31 symbols, 16 imports
-- `tests/test_filters_pure_functions.py` - code, 41 symbols, 6 imports
-- `tests/test_execution_service_methods.py` - code, 38 symbols, 4 imports
-- `README.md` - doc, 40 headings
-- `tests/test_regression_flows.py` - code, 26 symbols, 14 imports
-- `skills/git-workflow-and-versioning/SKILL.md` - doc, 40 headings
-- `skills/documentation-and-adrs/SKILL.md` - doc, 40 headings
-- `tests/test_execution_service_resilience.py` - code, 34 symbols, 5 imports
+## Key files
+- `main.py` - minimal entry point; loads the environment and calls `run_entrypoint` from `core/bot_app.py`
+- `core/bot_app.py` - builds `Bot` and wires runtime, loops, dashboard, Telegram, wallet sync
+- `core/execution_service.py` - order execution service
+- `core/execution_adapters.py` - execution adapters, including `shadow_live`
+- `tools/learning.py` - `Brain` used at runtime
+- `tests/` - unit tests (`test_*.py`)
