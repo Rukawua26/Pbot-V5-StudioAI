@@ -210,6 +210,8 @@ class BotSecurityRuntimeTest(unittest.TestCase):
         self.assertGreaterEqual(exchange.load_time_difference.call_count, 1)
         bot.sync_wallet.assert_called_once()
 
+    @patch("core.bot_connection.Config.BINANCE_API_SECRET", "secret")
+    @patch("core.bot_connection.Config.BINANCE_API_KEY", "key")
     @patch("core.bot_connection.Config.PAPER_MODE", True)
     @patch("core.bot_connection.ccxt.binance")
     def test_connect_to_binance_keeps_booting_in_paper_when_balance_check_fails(
@@ -217,18 +219,31 @@ class BotSecurityRuntimeTest(unittest.TestCase):
     ):
         exchange = MagicMock()
         exchange.load_markets.return_value = None
-        exchange.fetch_balance.side_effect = RuntimeError("invalid key")
         mocked_binance.return_value = exchange
 
+        # PAPER valida credenciales contra bot.execution.fetch_balance (no contra
+        # el exchange ccxt) y solo cuando hay API keys configuradas.
+        fetch_balance = MagicMock(side_effect=RuntimeError("invalid key"))
         bot = SimpleNamespace(
             log=MagicMock(),
-            execution=SimpleNamespace(exchange=None, load_markets=MagicMock()),
+            execution=SimpleNamespace(
+                exchange=None,
+                load_markets=MagicMock(),
+                fetch_balance=fetch_balance,
+            ),
             data_service=SimpleNamespace(exchange=None),
             sync_wallet=MagicMock(),
         )
 
         connect_to_binance(bot)
 
+        fetch_balance.assert_called_once()
+        self.assertTrue(
+            any(
+                "credenciales Binance no válidas" in str(call.args[0])
+                for call in bot.log.call_args_list
+            )
+        )
         bot.sync_wallet.assert_not_called()
         self.assertFalse(bot.is_hedge_mode)
 
@@ -268,9 +283,13 @@ class BotSecurityRuntimeTest(unittest.TestCase):
     def test_connect_to_binance_aborts_when_position_mode_detection_fails(
         self, mocked_binance
     ):
+        # exchange por defecto (con fetch_position_mode): se ejercita la rama
+        # principal, con sus dos intentos (con simbolo y sin simbolo), porque
+        # hasattr(bot.execution.exchange, "fetch_position_mode") es True.
         exchange = MagicMock()
         mocked_binance.return_value = exchange
 
+        fetch_position_mode = MagicMock(side_effect=RuntimeError("mode down"))
         bot = SimpleNamespace(
             log=MagicMock(),
             is_paused=False,
@@ -280,8 +299,7 @@ class BotSecurityRuntimeTest(unittest.TestCase):
                 exchange=None,
                 load_markets=MagicMock(),
                 fetch_balance=MagicMock(return_value={"USDT": {"total": 1}}),
-                fetch_position_mode=MagicMock(side_effect=RuntimeError("mode down")),
-                get_position_side_dual=MagicMock(side_effect=RuntimeError("mode down")),
+                fetch_position_mode=fetch_position_mode,
             ),
             data_service=SimpleNamespace(exchange=None),
             sync_wallet=MagicMock(),
@@ -291,6 +309,50 @@ class BotSecurityRuntimeTest(unittest.TestCase):
             connect_to_binance(bot)
 
         self.assertIn("modo Hedge/OneWay", str(ctx.exception))
+        # Dos intentos: primero con simbolo, luego el fallback sin argumentos.
+        self.assertEqual(fetch_position_mode.call_count, 2)
+        self.assertEqual(
+            fetch_position_mode.call_args_list[0].kwargs, {"symbol": "BTC/USDT:USDT"}
+        )
+        self.assertEqual(fetch_position_mode.call_args_list[1].args, ())
+        self.assertEqual(fetch_position_mode.call_args_list[1].kwargs, {})
+        self.assertTrue(bot.is_paused)
+        self.assertTrue(bot.integrity_lock_active)
+        self.assertTrue(bot.halt_system_active)
+        bot.sync_wallet.assert_not_called()
+
+    @patch("core.bot_connection.Config.ALLOW_REAL_TRADING", True)
+    @patch("core.bot_connection.Config.USE_TESTNET", False)
+    @patch("core.bot_connection.Config.PAPER_MODE", False)
+    @patch("core.bot_connection.ccxt.binance")
+    def test_connect_to_binance_aborts_when_position_side_dual_fallback_fails(
+        self, mocked_binance
+    ):
+        # ccxt sin fetch_position_mode: hasattr() sobre el exchange es False y el
+        # codigo cae al endpoint directo get_position_side_dual (rama else).
+        mocked_binance.return_value = MagicMock(spec=["load_time_difference"])
+
+        get_position_side_dual = MagicMock(side_effect=RuntimeError("dual down"))
+        bot = SimpleNamespace(
+            log=MagicMock(),
+            is_paused=False,
+            integrity_lock_active=False,
+            halt_system_active=False,
+            execution=SimpleNamespace(
+                exchange=None,
+                load_markets=MagicMock(),
+                fetch_balance=MagicMock(return_value={"USDT": {"total": 1}}),
+                get_position_side_dual=get_position_side_dual,
+            ),
+            data_service=SimpleNamespace(exchange=None),
+            sync_wallet=MagicMock(),
+        )
+
+        with self.assertRaises(RuntimeError) as ctx:
+            connect_to_binance(bot)
+
+        self.assertIn("modo Hedge/OneWay", str(ctx.exception))
+        get_position_side_dual.assert_called_once()
         self.assertTrue(bot.is_paused)
         self.assertTrue(bot.integrity_lock_active)
         self.assertTrue(bot.halt_system_active)
