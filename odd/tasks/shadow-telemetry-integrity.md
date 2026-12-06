@@ -42,29 +42,39 @@ for close events and recorded filter decisions. Observational only: no trading d
   bootstrap bounds, verdicts) must be identical to the sequential run.
 - S12: Read-only investigation and fix proposal for the REAL stop gaps recorded in L14.
 - S13: Prepare push and PR of research/edge-20usd; nothing is published without the user's
-  confirmation.
+  confirmation. Current delivery is a read-only review-slice proposal: user selected
+  "Proponer cortes de revisión (recomendado)" (L25), not history restructuring.
 
 ## Tasks
-- T1: S1, route worker, commit: none (repo policy: no commit without explicit request) - DONE:
-  `trade_uid` emitted (entry_client_order_id or symbol+side+open_time+entry); report dedupes by it,
-  legacy fallback kept. 15 tests OK, report 6 closes.
-- T2: S2, route worker, commit: none - DONE: root cause = all 8 TTF return paths bypassed the
-  emission at filters.py:1085; now one observational wrapper emits once per evaluation
-  (filters.py:462), results unchanged. 6 new + 76 existing tests OK.
-- T4: S4, route worker, commit: none - DONE: tools/hypothesis_backtest.py + 15 tests; H1 and H2
-  rejected in Validate (net -0.49R / -0.39R, pre-cost -0.24R / -0.19R, equal to coin-flip
-  baseline); holdout unused.
-- T5: S5, route parent, commit: none
-- T6: S6, route worker, commit: pending
-- T7: S7, route investigation then worker, commit: pending
-- T8: S8, route worker + gentle-ai-verify (runtime critical: guardian), commit: pending
-- T9: S9, route worker (docs only), commit: pending
-- T10: S10, route worker, commit: pending
-- T11: S11, route worker, commit: pending
-- T12: S12, route explore (read-only), commit: none
-- T13: S13, route parent, commit: none
-- T3: S3, route gentle-ai-verify, commit: none - DONE: re-verification PASS S1, S2, S4
-  (hash-identified candidate, 114 tests, probes, report 6 closes).
+- T1: S1, route worker + verify, commits: 8713056, 2e13155, 7b42d8b - DONE: exact UID-only
+  deduplication; legacy events counted with disclosure; no invented identity without source data.
+- T2: S2, route worker + verify, commit: 8713056 - DONE: wrapper emits once across 8 TTF paths;
+  logging/telemetry failures do not alter decisions.
+- T4: S4, route worker + verify, commits: da4600e, 4e785dd - DONE: H1/H2 rejected in Validate;
+  corrected gross +0.005/+0.007 R, net -0.4912/-0.3918 R; real holdout unused.
+- T5: S5, route parent, commit: none - DROPPED: user declined further recovery; prior escalated
+  lineages remain unresolved, not approved.
+- T6: S6, route worker, commit: f3e67c4 (tool) - DONE (2026-12-06): full 8-symbol Explore+
+  Validate completed with `tools/research_pipeline.py`, parity-demonstrated against the
+  legacy engine. Universe complete; all three variants REJECTED on Validate. Gross R A0
+  +0.0268 against cost 0.5591 per trade -> net -0.5323 R, profit factor 0.395, bootstrap
+  lower bound -0.6186, negative in 8/8 symbols and in both splits. No variant is eligible
+  for Holdout and the Holdout was not read. No SHADOW, leverage or stop change. Results
+  appended to `docs/research/prereg-stop-cost.md`.
+- T7: S7, route investigation + worker + verify, commit: 8d780e4 - DONE: RECOVERY_GAP separation.
+- T8: S8, route worker + independent verify, commit: 9c1828a - DONE: opt-in exit calculation
+  policy, default off; A/B evidence L17. Not complete operational equivalence to REAL.
+- T9: S9, route worker (docs), commit: 16ea8ad - DONE: roadmap reconciled with then-current evidence.
+- T10: S10, route worker, commit: 8d97b35 - DONE: joined executor teardown; RED/GREEN, 30/30.
+- T11: S11, route worker + independent verify + native review, commit: pending - IN PROGRESS:
+  corrected R3-001; native approval acknowledged; suite 1577 OK (4 skipped), independent
+  verification partial; blocked on verifier baseline-preparation constraint (L24).
+- T12: S12, route explore (read-only), commit: ff30c78 - DONE: findings only, L21;
+  no REAL fix implementation authorized.
+- T13: S13, route parent + explore, commit: none - DONE (proposal only): existing draft PR
+  confirmed; read-only review map delivered (L26), no history operations or publication.
+- T3: S3, route independent verify, commits: 7b42d8b and earlier verified slices - DONE:
+  PASS S1/S2/S4/S6(tool)/S7, 140 tests and probes (L13). Historical evidence, not T11 proof.
 
 ## Log
 - L1: "quiero que resuelvas todo lo que se necesita tienes mi autorizacion debes corregir o hacer
@@ -155,3 +165,51 @@ for close events and recorded filter decisions. Observational only: no trading d
   (core/bot_wallet_sync.py:818-821,831-875), reachable every 15 s in REAL; $1000 notional -> $50.
   (c) LOW - sizing override (core/trade_entry.py:629-632) still bounded by the final $2 veto but
   can exceed the 1.2% budget. Fixes not implemented: REAL runtime critical, needs user decision.
+- L22: T11 delivered --workers (default 1), ordered spawn pools and preserved shared EMA coin RNG.
+  Worker RED/GREEN 35 tests; synthetic timing 4.361s vs 3.636s (1.199x), not full-data throughput.
+  Native review review-a21c3be3e8b8ba72 corroborated R3-001: incomplete Holdout universe silently
+  skipped symbols. One correction (+71 diff lines within 90 planned) rejects missing symbols;
+  synthetic workers=1/3 tests assert exact error, exit 2, no simulation/report; full universe passes.
+  Worker final 36 tests OK; Ruff initially failed new test formatting, fixed and final checks pass.
+  Native targeted validation approved; acknowledgement burned authority for target
+  sha256:c99fd5f62c70945093fa9b909ae7615ff135324a673679adf66659ea07737505.
+  Informational R3-002 (wait for batch after a worker error) and R3-003 (workers may outlive killed
+  coordinator) are separate follow-ups; no new correction offered. Independent verifier's initial
+  baseline preparation blocked before tests because full archive would include forbidden files;
+  continued with explicitly allowlisted non-sensitive Python sources only, functional checks pending.
+  Real Holdout was not read. Existing T6 run and frozen preregistrations untouched.
+- L23: T13 read-only diagnostics confirm PR #1 OPEN draft toward main; no branch upstream, so
+  ahead/behind unavailable. Against local main (not fetched), committed branch changes 254 files,
+  +15521/-1636 lines. Recent-work draft does NOT describe entire branch. Local draft now labels
+  fees as estimated_virtual for the six-close campaign, limits SHADOW equivalence to exit policy,
+  attributes 1571 tests to historical T8, and distinguishes human single-use Holdout discipline
+  from persisted enforcement. No push, PR edits or branch restructuring performed.
+- L24: Independent verifier continuation produced partial proof only: EMA three-symbol default vs
+  workers=3 books/baselines/summaries/bootstrap identical, H1 counts 8/10/13 and H2 14/16/18;
+  synthetic missing/full Holdout guard test PASS; six invalid-workers CLI cases exit 2; Ruff PASS.
+  BASE comparison and independent stop/cost probe not run. Verifier still required its full Git
+  preparer (forbidden tracked private-path access) and did not execute the suite; no further
+  equivalent verifier attempt. Parent ran full unit suite once as job-3: exit 0, 1577 tests in
+  180.528s, OK (skipped=4). This is not an independent S11 PASS or full CI parity. T11 remains
+  uncommitted/incomplete pending a valid independent verification route or user disposition.
+- L25: User selected "Proponer cortes de revisión (recomendado)" (review_slices_proposal):
+  propose coherent review units with tests/docs attached, preserve PR #1 as draft, no Git
+  restructuring or publication. T13 continues as a read-only map, not execution of a split.
+- L26: T13 proposal complete: provisional inherited stages H1 TTF/research, H2 security/sizing,
+  H3 protection/wallet/reconciliation, H4 environment/CI/testnet; recent review units R1 telemetry,
+  R2 final UID-only report, R3 recovery-gap, R4 EMA, R5 stop/cost, R6 exit policy, R7 test fixture,
+  R8 parallelism. Dependencies R1->R2->R3 and R4->R5->R8; inherited base compatibility unproven.
+  EMA 1052 lines, stop/cost 812 and corrected T11 about447 exceed the ~400-line target; other
+  per-unit sizes and cherry-pickability unconfirmed. Keep tests/docs with behavior; never replay
+  superseded dedup heuristics mechanically. Existing PR stays draft. Implementing a split needs
+  separately established base/dependencies and explicit authorization; nothing restructured.
+- L27: T6 cerrado el 2026-12-06. El motor legado murio dos veces por suspension del sistema
+  (deadlock de multiprocessing, 9 h sin output, workers idle), asi que la corrida completa se
+  hizo con `tools/research_pipeline.py`, cuya paridad trade-a-trade contra el motor legado esta
+  demostrada (A0/A1/A2 sobre 1 simbolo-mes, comparacion campo por campo con 1e-9). 16
+  symbol-splits en 2 h 23 m. Universo completo 8/8. Veredicto: A0 gross R +0.0268 (positivo
+  pero indistinguible de cero), coste 0.5591 R por trade, neto -0.5323 R, profit factor 0.395,
+  cota inferior 99.17% -0.6186, mismo signo negativo en 8/8 simbolos y en Explore (-0.5027).
+  Los tres variantes REJECTED por la Regla 3. Par A2-A1: +0.0187 R con cota 97.5% +0.0023
+  (informacion; no rescata el hueco de coste). Sin cambio de SHADOW, leverage ni distancia de
+  stop; Holdout no leido. Resultados anexados a `docs/research/prereg-stop-cost.md`.
