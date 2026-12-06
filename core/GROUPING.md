@@ -144,7 +144,6 @@ Files that define the application lifecycle.
 | `cycle_context.py` | Immutable cycle snapshot |
 | `shadow_logger.py` | Shadow operations logger |
 | `telegram_api.py` | Telegram wrapper |
-| `rag_cache.py` | RAG cache |
 | `ablation_manager.py` | Ablation study management |
 | `backtester.py` | Vectorized backtester |
 

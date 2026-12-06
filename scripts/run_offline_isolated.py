@@ -163,6 +163,11 @@ def source_mounts(selections):
         if not raw:
             continue
         relative = Path(os.fsdecode(raw))
+        # El indice puede listar un archivo del worktree que ya no existe: un
+        # borrado sin stage es un estado normal antes de commitear, y no hay
+        # nada que montar. Sin este salto el runner muere con ENOENT.
+        if not (ROOT / relative).is_file():
+            continue
         if (
             str(relative.parent) in SOURCE_DIRS
             and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*\.py", relative.name)

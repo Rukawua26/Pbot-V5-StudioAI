@@ -348,3 +348,32 @@ class OfflineRunnerTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _runner_module():
+    """Load the runner as a module; its main() is guarded so import is inert."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("pbot_offline_runner", RUNNER)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+class SourceMountsTests(unittest.TestCase):
+    """An index entry with no file in the worktree is skipped, never fatal."""
+
+    def test_tracked_file_missing_from_the_worktree_is_skipped(self):
+        from unittest import mock
+
+        runner = _runner_module()
+        listing = b"core/__deleted_probe__.py\0core/trade_helpers.py\0"
+        completed = subprocess.CompletedProcess(
+            args=[], returncode=0, stdout=listing, stderr=b""
+        )
+        with mock.patch.object(runner.subprocess, "run", return_value=completed):
+            mounts = runner.source_mounts([])
+        destinations = [destination for _, destination in mounts]
+        self.assertNotIn("/src/core/__deleted_probe__.py", destinations)
+        self.assertIsInstance(mounts, list)

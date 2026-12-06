@@ -21,11 +21,6 @@ from core.active_trade_store import (
 )
 from core.learning_paths import DEFAULT_DB_PATH
 from core.model_loader import safe_pickle_load
-from core.rag_cache import (
-    get_rag_inference as run_rag_inference,
-    init_rag_cache as run_init_rag_cache,
-    update_rag_cache as run_update_rag_cache,
-)
 from core.shadow_logger import (
     AsyncShadowLogger,
     LazyShadowLogger,
@@ -43,8 +38,6 @@ import time
 import logging
 
 logger = logging.getLogger(__name__)
-
-RAG_CACHE_MAX_TRADES = 5000
 
 # --- UMBRALES DE LATENCIA RAG (v119) ---
 RAG_LATENCY_OK_MS = 10.0
@@ -65,7 +58,6 @@ class Brain:
         self.db_name = db_name
         self.pending_model_update = False  # [SRE] Flag para recarga oportunista
         self._init_db()
-        self._init_rag_cache()
 
     def _get_conn(self):
         conn = sqlite3.connect(self.db_name, timeout=30.0)
@@ -447,12 +439,6 @@ class Brain:
         conn.commit()
         conn.close()
 
-    def _init_rag_cache(self):
-        return run_init_rag_cache(self, RAG_CACHE_MAX_TRADES)
-
-    def update_rag_cache(self, trade_data):
-        return run_update_rag_cache(self, trade_data, RAG_CACHE_MAX_TRADES)
-
     def log_trade(self, trade_data):
         try:
             conn = self._get_conn()
@@ -525,8 +511,6 @@ class Brain:
             trade_id = c.lastrowid
             conn.commit()
             conn.close()
-            # Update RAM RAG cache with this new trade
-            self.update_rag_cache(trade_data)
 
             # Clasificar y actualizar patrones
             self._classify_pattern(trade_data, snap)
@@ -1318,17 +1302,12 @@ class Brain:
             for agent, vote in agent_votes.items():
                 c.execute(
                     """
-                    INSERT INTO agent_meta_learning (agent_id, context_type, avg_vote_when_wrong, avg_vote_when_right, sample_count, optimal_threshold)
-                    VALUES (?, ?, ?, ?, 1, 60.0)
+                    INSERT INTO agent_meta_learning (agent_id, context_type, avg_vote_when_wrong, avg_vote_when_right, sample_count)
+                    VALUES (?, ?, ?, ?, 1)
                     ON CONFLICT(agent_id, context_type) DO UPDATE SET
                         avg_vote_when_wrong = (avg_vote_when_wrong * sample_count + ?) / (sample_count + 1),
                         avg_vote_when_right = (avg_vote_when_right * sample_count + ?) / (sample_count + 1),
-                        sample_count = sample_count + 1,
-                        optimal_threshold = CASE 
-                            WHEN ? > 0 AND avg_vote_when_right > avg_vote_when_wrong THEN MIN(80.0, optimal_threshold + 0.5)
-                            WHEN ? < 0 AND avg_vote_when_wrong > avg_vote_when_right THEN MAX(40.0, optimal_threshold - 0.5)
-                            ELSE optimal_threshold
-                        END
+                        sample_count = sample_count + 1
                 """,
                     (
                         agent,
@@ -1337,8 +1316,6 @@ class Brain:
                         vote if is_win else 50.0,
                         vote if not is_win else 50.0,
                         vote if is_win else 50.0,
-                        pnl_percent,
-                        pnl_percent,
                     ),
                 )
 
@@ -2781,9 +2758,6 @@ class Brain:
             return [{"time": r["timestamp"], "value": r["balance"]} for r in rows]
         except Exception:
             return []
-
-    def get_rag_inference(self, symbol, current_features):
-        return run_rag_inference(self, symbol, current_features, Config)
 
     # =====================================================
     # 📊 ANÁLISIS DINÁMICO DE HORARIOS (v110.3)

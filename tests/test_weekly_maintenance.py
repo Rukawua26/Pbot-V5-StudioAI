@@ -4,7 +4,6 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
-import tools.learning as learning
 from core import bot_weekly_ops
 from tools.learning import Brain
 
@@ -110,30 +109,6 @@ class WeeklyMaintenanceTest(unittest.TestCase):
             calls, [{"shadow_days_to_keep": 30, "signal_days_to_keep": 30}]
         )
         self.assertTrue(any("viernes 10:00 UTC" in entry for entry in logs))
-
-    def test_rag_cache_is_limited_to_recent_trades(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            brain = Brain(str(Path(tmp) / "brain.db"))
-            original_limit = learning.RAG_CACHE_MAX_TRADES
-            learning.RAG_CACHE_MAX_TRADES = 3
-            brain.rag_cache_matrix = learning.np.empty((0, 8))
-            brain.rag_cache_meta = []
-            try:
-                for idx in range(5):
-                    brain.update_rag_cache(
-                        {
-                            "symbol": f"SYM{idx}/USDT",
-                            "pnl_percent": 1.0,
-                            "timestamp": str(idx),
-                            "market_snapshot": {"rsi": 50, "adx": 20},
-                        }
-                    )
-            finally:
-                learning.RAG_CACHE_MAX_TRADES = original_limit
-
-            self.assertEqual(len(brain.rag_cache_meta), 3)
-            self.assertEqual(brain.rag_cache_meta[0]["symbol"], "SYM2/USDT")
-            self.assertEqual(brain.rag_cache_matrix.shape[0], 3)
 
 
 if __name__ == "__main__":
