@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,6 +13,25 @@ os.environ.setdefault("SNIPER_CONTROL_API_KEY", "test-control-key-for-tests")
 # Importing the API must not initialize a production database in tests.
 with patch("tools.intelligence.storage.ensure_intelligence_tables"):
     from tools import dashboard_api_server as api
+
+
+_LOCAL_SCRIPT_RE = re.compile(
+    r"""<script\b[^>]*?\bsrc\s*=\s*(['"])(/static/[^'"]+\.js)\1""", re.IGNORECASE
+)
+
+
+def client_sources():
+    """Texto del cliente: `index.html` mas cada JS local que carga.
+
+    El codigo del dashboard vive en `/static/*.js`; leer solo `index.html`
+    dejaria estas aserciones sin nada que mirar.
+    """
+    static = Path(api.STATIC_DIR)
+    html = (static / "index.html").read_text()
+    parts = [html]
+    for match in _LOCAL_SCRIPT_RE.finditer(html):
+        parts.append((static / match.group(2)[len("/static/") :]).read_text())
+    return "\n".join(parts)
 
 
 def asgi_request(
@@ -192,7 +212,7 @@ class DashboardAuthTest(unittest.TestCase):
         generate.assert_called_once_with(db_path=api.DB_PATH)
 
     def test_ui_control_requests_share_auth_retry_and_visible_errors(self):
-        html = (Path(api.STATIC_DIR) / "index.html").read_text()
+        html = client_sources()
         self.assertTrue("async function controlRequest(" in html)
         helper = html.split("async function controlRequest(")[-1].split(
             "function switchTab"
@@ -211,11 +231,18 @@ class DashboardAuthTest(unittest.TestCase):
             "/command",
             "/trade/close",
             "/trade/breakeven",
-            "/intelligence/generate",
         ):
             self.assertTrue("controlRequest(API + '" + route + "'" in html, route)
+        # `/intelligence/generate` se retiro junto con el panel `intelligence`, que no
+        # tenia boton en la barra de pestanas y por lo tanto era inalcanzable. Si esa
+        # capacidad vuelve a la UI, debe pasar por `controlRequest` como las demas.
+        self.assertNotIn(
+            "controlRequest(API + '/intelligence/generate'",
+            html,
+            "la UI ya no expone generacion de inteligencia",
+        )
 
     def test_ui_sends_matching_control_header(self):
-        html = (Path(api.STATIC_DIR) / "index.html").read_text()
+        html = client_sources()
         self.assertIn("headers['X-Control-API-Key'] = k;", html)
         self.assertNotIn("headers['X-Control-Key']", html)

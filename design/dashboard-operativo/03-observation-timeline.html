@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Línea de observación · Pbot V5</title>
+<style>
+  :root {
+    --bg: #f7f8fa; --panel: #ffffff; --line: #dfe3ea; --line-soft: #eceff4;
+    --ink: #14181f; --muted: #5d6675;
+    --safe: #15803d; --sim: #4338ca; --incident: #b45309; --danger: #b91c1c;
+    --night: #e6e9f0;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    background: var(--bg); color: var(--ink);
+    font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, system-ui, sans-serif;
+    padding: 26px 32px 44px;
+  }
+  .num { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
+  h1, h2 { margin: 0; font-weight: 600; }
+  h1 { font-size: 20px; letter-spacing: -.005em; }
+  h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .09em; color: var(--muted); }
+  :focus-visible { outline: 2px solid #1d4ed8; outline-offset: 2px; border-radius: 4px; }
+
+  .top { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; padding-bottom: 16px; border-bottom: 1px solid var(--line); }
+  .top .meta { color: var(--muted); font-size: 13px; }
+  .top .meta b { color: var(--ink); }
+  .top .fresh { margin-left: auto; font-size: 12.5px; color: var(--muted); }
+
+  .claim { margin: 20px 0 6px; font-size: 19px; font-weight: 600; line-height: 1.35; max-width: 78ch; }
+  .claim em { font-style: normal; color: var(--incident); }
+  .sub { margin: 0; color: var(--muted); font-size: 13.5px; max-width: 88ch; }
+
+  .verdict { margin: 18px 0 4px; padding: 14px 18px; border-radius: 8px; background: #fff7ed;
+    border: 1px solid #fed7aa; border-left: 4px solid var(--incident); }
+  .verdict .lede { margin: 0; font-size: 19px; font-weight: 600; line-height: 1.3; }
+  .verdict .lines { margin: 6px 0 0; display: flex; gap: 18px; flex-wrap: wrap; font-size: 12.5px; color: var(--muted); }
+  .verdict .lines b { color: var(--ink); }
+
+  .board { margin-top: 26px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+
+  .axis { display: grid; grid-template-columns: 190px minmax(0,1fr) 210px; align-items: end; padding: 12px 18px 0; gap: 18px; }
+  .axis .ticks { position: relative; height: 26px; border-bottom: 1px solid var(--line); }
+  .tick { position: absolute; top: 0; font-size: 11px; color: var(--muted); transform: translateX(-50%); white-space: nowrap; }
+  .tick::after { content: ""; position: absolute; left: 50%; bottom: -13px; width: 1px; height: 8px; background: var(--line); }
+  .axis .lead { font-size: 11.5px; color: var(--muted); text-transform: uppercase; letter-spacing: .07em; }
+
+  .rows { position: relative; padding: 6px 18px 18px; display: grid; gap: 10px; }
+
+  .night-band { position: absolute; top: 0; bottom: 0; left: 0; width: 100%; pointer-events: none; }
+  .night-band .band {
+    position: absolute; top: 0; bottom: 0; left: 59.6%; width: 46.9%;
+    background: var(--night); border-left: 1px solid #cbd2df; border-right: 1px solid #cbd2df;
+  }
+  .night-note {
+    position: absolute; top: 8px; left: 59.6%; width: 46.9%;
+    font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: #4b5563;
+    padding-left: 8px; font-weight: 600;
+  }
+
+  .row { display: grid; grid-template-columns: 190px minmax(0,1fr) 210px; gap: 18px; align-items: center; padding: 12px 0; border-bottom: 1px solid var(--line-soft); position: relative; }
+  .row:last-child { border-bottom: none; }
+
+  .who { display: grid; gap: 2px; }
+  .who b { font-size: 15px; }
+  .who span { font-size: 12px; color: var(--muted); }
+
+  .track { position: relative; height: 26px; }
+  .track::before { content: ""; position: absolute; left: 0; right: 0; top: 50%; height: 1px; background: var(--line-soft); }
+  .seg { position: absolute; top: 3px; height: 20px; border-radius: 3px; }
+  .seg.on { background: var(--sim); }
+  .seg.off { background: repeating-linear-gradient(45deg, #a9b1c4 0 4px, #cfd5e2 4px 8px); border: 1px solid #b6bdcc; }
+  .mark { position: absolute; top: -3px; width: 2px; height: 32px; background: var(--ink); }
+  .mark-label { position: absolute; top: -19px; font-size: 10.5px; color: var(--muted); transform: translateX(-50%); white-space: nowrap; }
+
+  .verdict { display: grid; gap: 3px; justify-items: start; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600;
+          padding: 2px 9px; border-radius: 999px; border: 1px solid currentColor; }
+  .pv-exchange { color: var(--safe); }
+  .pv-process { color: var(--sim); }
+  .pv-unverified { color: var(--incident); }
+  .verdict small { font-size: 11.5px; color: var(--muted); }
+
+  .ledger { margin-top: 26px; }
+  .ledger-list { margin-top: 10px; display: grid; gap: 1px; background: var(--line); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  .lrow { background: var(--panel); display: grid; grid-template-columns: 150px 170px 1fr auto; gap: 14px; padding: 11px 18px; align-items: center; font-size: 13.5px; }
+  .c-gap { color: var(--incident); font-weight: 600; }
+  .c-tp { color: var(--safe); font-weight: 600; }
+  .c-sl { color: var(--danger); font-weight: 600; }
+  .neg { color: var(--danger); } .pos { color: var(--safe); }
+
+  .legend { margin-top: 18px; display: flex; gap: 22px; flex-wrap: wrap; font-size: 12.5px; color: var(--muted); }
+  .legend span { display: inline-flex; align-items: center; gap: 8px; }
+  .sw { width: 22px; height: 10px; border-radius: 3px; }
+  .sw.on { background: var(--sim); }
+  .sw.off { background: repeating-linear-gradient(45deg, #a9b1c4 0 4px, #cfd5e2 4px 8px); border: 1px solid #b6bdcc; }
+  .sw.night { background: var(--night); border: 1px solid #cbd2df; }
+  .sw.mark { width: 2px; height: 14px; background: var(--ink); }
+
+  footer { margin-top: 26px; color: var(--muted); font-size: 12px; }
+
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+  @media (max-width: 980px) {
+    body { padding: 16px; }
+    .axis, .row { grid-template-columns: 120px minmax(0,1fr); }
+    .axis .lead:last-child, .row .verdict { display: none; }
+    .claim { font-size: 17px; }
+  }
+</style>
+</head>
+<body>
+
+<header class="top">
+  <h1>Línea de observación</h1>
+  <span class="meta">modo <b>REAL</b> · ventana 08:00 ayer → 08:00 hoy</span>
+  <span class="fresh">estado leído hace 2 s · balance <b class="num">$1.247,80</b></span>
+</header>
+
+<p class="claim">La PC estuvo apagada <em>11 h 15 m</em>. Dos posiciones vivieron ese hueco: una con stop en el exchange, una real sin stop validado.</p>
+<p class="sub">Cada barra muestra el tiempo que el bot realmente observó. Lo rayado es tiempo que no miró: el mercado se movió igual, la decisión no.</p>
+
+<div class="verdict" role="status">
+  <p class="lede">1 posición real no tiene stop en el exchange</p>
+  <div class="lines">
+    <span><b>SOLUSDT</b> · 18 min observada · sin protección si la PC se apaga</span>
+    <span>4 abiertas · <b>1</b> sin protección</span>
+    <span>estado hace <b>2 s</b></span>
+  </div>
+</div>
+
+<div class="board">
+  <div class="axis">
+    <div class="lead">posición</div>
+    <div class="ticks" aria-hidden="true">
+      <span class="tick" style="left:0%">08:00</span>
+      <span class="tick" style="left:25%">14:00</span>
+      <span class="tick" style="left:50%">20:00</span>
+      <span class="tick" style="left:75%">02:00</span>
+      <span class="tick" style="left:100%">08:00</span>
+    </div>
+    <div class="lead">protección</div>
+  </div>
+
+  <div class="rows">
+    <div class="night-band" aria-hidden="true">
+      <div class="band"></div>
+      <div class="night-note">sin observación · PC apagada</div>
+    </div>
+
+    <div class="row">
+      <div class="who"><b>BTCUSDT</b><span>real · abierta 05:46</span></div>
+      <div class="track" role="img" aria-label="Observada 2 horas 14 minutos, sin huecos">
+        <span class="seg on" style="left:90.7%; width:9.3%"></span>
+      </div>
+      <div class="verdict">
+        <span class="pill pv-exchange">EXCHANGE</span>
+        <small>protegida con la PC apagada</small>
+      </div>
+    </div>
+
+    <div class="row">
+      <div class="who"><b>ETHUSDT</b><span>real · abierta 19:50</span></div>
+      <div class="track" role="img" aria-label="Observada 25 minutos, 11 horas 15 minutos sin observar, observada 30 minutos">
+        <span class="seg on" style="left:49.3%; width:1.7%"></span>
+        <span class="seg off" style="left:51.0%; width:46.9%"></span>
+        <span class="seg on" style="left:97.9%; width:2.1%"></span>
+        <span class="mark" style="left:49.3%"></span>
+        <span class="mark-label" style="left:49.3%">entrada</span>
+      </div>
+      <div class="verdict">
+        <span class="pill pv-exchange">EXCHANGE</span>
+        <small>stop 3.041,00 quedó en el exchange toda la noche</small>
+      </div>
+    </div>
+
+    <div class="row">
+      <div class="who"><b>XRPUSDT</b><span>shadow · abierta 19:30</span></div>
+      <div class="track" role="img" aria-label="Observada 45 minutos, 11 horas 15 minutos sin observar, observada 30 minutos">
+        <span class="seg on" style="left:47.9%; width:3.1%"></span>
+        <span class="seg off" style="left:51.0%; width:46.9%"></span>
+        <span class="seg on" style="left:97.9%; width:2.1%"></span>
+        <span class="mark" style="left:47.9%"></span>
+        <span class="mark-label" style="left:47.9%">entrada</span>
+      </div>
+      <div class="verdict">
+        <span class="pill pv-process">PROCESS</span>
+        <small>simulada: sin chequeo durante el hueco</small>
+      </div>
+    </div>
+
+    <div class="row">
+      <div class="who"><b>SOLUSDT</b><span>real · abierta 07:42</span></div>
+      <div class="track" role="img" aria-label="Observada 18 minutos, sin huecos">
+        <span class="seg on" style="left:98.75%; width:1.25%"></span>
+      </div>
+      <div class="verdict">
+        <span class="pill pv-unverified">UNVERIFIED</span>
+        <small>sin orden de stop en el exchange</small>
+      </div>
+    </div>
+  </div>
+</div>
+
+<section class="ledger" aria-labelledby="ledger-t">
+  <h2 id="ledger-t">Qué cerró durante el hueco</h2>
+  <div class="ledger-list">
+    <div class="lrow"><span class="c-gap">RECOVERY_GAP</span><b>LINKUSDT</b><span>stop tocado con la PC apagada, primera cotización disponible al arrancar</span><span class="num neg">−0,42 R</span></div>
+    <div class="lrow"><span class="c-tp">TAKE_PROFIT</span><b>DOGEUSDT</b><span>objetivo alcanzado a las 21:48, con la sesión activa</span><span class="num pos">+1,80 R</span></div>
+    <div class="lrow"><span class="c-sl">HARD_SL</span><b>ADAUSDT</b><span>stop del exchange ejecutado, sin relación con el apagado</span><span class="num neg">−1,00 R</span></div>
+  </div>
+</section>
+
+<div class="legend">
+  <span><i class="sw on"></i> observado</span>
+  <span><i class="sw off"></i> sin observar</span>
+  <span><i class="sw night"></i> PC apagada</span>
+  <span><i class="sw mark"></i> entrada</span>
+</div>
+
+<footer>Diseño · cifras ilustrativas · solo <b>EXCHANGE</b> sobrevive a que el proceso se apague</footer>
+
+</body>
+</html>

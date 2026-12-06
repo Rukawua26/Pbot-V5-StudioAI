@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import re
 import tempfile
 import threading
 import unittest
@@ -23,6 +24,24 @@ from tools.intelligence.storage import (
 DASHBOARD_HTML = (
     Path(__file__).resolve().parents[1] / "dashboard" / "static" / "index.html"
 )
+
+_LOCAL_SCRIPT_RE = re.compile(
+    r"""<script\b[^>]*?\bsrc\s*=\s*(['"])(/static/[^'"]+\.js)\1""", re.IGNORECASE
+)
+
+
+def dashboard_client_sources():
+    """Texto del cliente: `index.html` mas cada JS local que carga.
+
+    El codigo del dashboard vive en `/static/*.js`; leer solo `index.html`
+    dejaria estas aserciones sin nada que mirar.
+    """
+    html = DASHBOARD_HTML.read_text(encoding="utf-8")
+    parts = [html]
+    for match in _LOCAL_SCRIPT_RE.finditer(html):
+        target = DASHBOARD_HTML.parent / match.group(2)[len("/static/") :]
+        parts.append(target.read_text(encoding="utf-8"))
+    return "\n".join(parts)
 
 
 class _DummyBot:
@@ -400,7 +419,7 @@ class DashboardIpcTest(unittest.TestCase):
         self.assertEqual(result["advisories"], 1)
 
     def test_dashboard_static_includes_cockpit_tab(self):
-        html = DASHBOARD_HTML.read_text(encoding="utf-8")
+        html = dashboard_client_sources()
         self.assertIn('data-tab="cockpit"', html)
         self.assertIn('id="cockpitCanvas1H"', html)
         self.assertIn('id="cockpitCanvas5M"', html)
@@ -412,25 +431,25 @@ class DashboardIpcTest(unittest.TestCase):
         self.assertIn("refreshCockpitLive", html)
 
     def test_dashboard_static_includes_intelligence_tab(self):
-        html = DASHBOARD_HTML.read_text(encoding="utf-8")
+        html = dashboard_client_sources()
         self.assertIn('data-tab="terminal"', html)
         self.assertIn('data-tab="radar"', html)
         self.assertIn('data-tab="trades"', html)
 
     def test_dashboard_static_uses_local_cookie_auth_without_startup_prompt(self):
-        html = DASHBOARD_HTML.read_text(encoding="utf-8")
+        html = dashboard_client_sources()
 
         self.assertIn("data-theme", html)
         self.assertIn("Master Control & Risk Radar", html)
 
     def test_dashboard_radar_uses_viewport_height(self):
-        html = DASHBOARD_HTML.read_text(encoding="utf-8")
+        html = dashboard_client_sources()
 
         self.assertIn("radar-table-wrap", html)
         self.assertIn('data-tab="radar"', html)
 
     def test_dashboard_radar_has_summary_filters_and_compact_reasons(self):
-        html = DASHBOARD_HTML.read_text(encoding="utf-8")
+        html = dashboard_client_sources()
 
         self.assertIn('id="radar-summary"', html)
         self.assertIn('data-radar-filter="near"', html)

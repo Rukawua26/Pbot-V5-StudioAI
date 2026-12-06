@@ -13,6 +13,7 @@ from collections import deque
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from core.learning_paths import DEFAULT_DB_PATH
@@ -90,6 +91,10 @@ app.add_middleware(
     allow_headers=["*"],
     allow_methods=["*"],
 )
+
+# Assets estaticos del dashboard (`operational.css`/`operational.js`). El mount
+# solo cubre el prefijo `/static`, asi que no puede tapar la ruta `/`.
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
 def _clamp_limit(value: int, default: int = 100, maximum: int = 500) -> int:

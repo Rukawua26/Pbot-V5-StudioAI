@@ -1,0 +1,14 @@
+{
+  "title": "Dashboard operativo",
+  "brief": "Vista operativa del bot de trading en PC no 24/7: qué está protegido si la máquina se apaga, qué sobrevivió el hueco nocturno, por qué cerró cada posición y si el dato está fresco.",
+  "feature": "odd/tasks/dashboard-operational-view.md",
+  "artboards": [
+    {
+      "file": "03-observation-timeline.html",
+      "title": "Línea de observación",
+      "tradeoff": "Hace evidente el tiempo no monitoreado y el apagado en una sola imagen, con el veredicto de peor caso arriba; no sirve para precio en vivo y la línea pierde resolución con muchas posiciones o ventanas cortas.",
+      "width": 1440,
+      "height": 900
+    }
+  ]
+}

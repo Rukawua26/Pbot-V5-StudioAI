@@ -1,4 +1,8 @@
-"""Snapshot de estado del bot para dashboard externo. Zero acoplamiento al bot."""
+"""Snapshot de estado del bot para dashboard externo. Zero acoplamiento al bot.
+
+Solo proyecta datos ya presentes en memoria; los saneadores vienen de
+`core.trade_helpers` para no re-derivar reglas de negocio al leer el trade.
+"""
 
 import json
 import logging
@@ -6,6 +10,13 @@ import os
 import time
 
 from config import Config
+from core.trade_helpers import (
+    exit_clock_offset_minutes,
+    exit_recovery_gap_at,
+    exit_recovery_gap_minutes,
+    sl_exchange_order_id,
+    sl_protection_source,
+)
 
 STATE_FILE = "/dev/shm/sniper_state.json"
 _INTERVAL = 2.0
@@ -159,6 +170,12 @@ def _write_state_snapshot(bot):
                 "duration_s": int(duration_s),
                 "status": str(t.get("status") or "OPEN"),
                 "is_shadow": bool(t.get("is_shadow", False)),
+                # S4/S3: recuperacion y proteccion derivadas del propio trade.
+                "clock_offset_minutes": exit_clock_offset_minutes(t),
+                "recovery_gap_minutes": exit_recovery_gap_minutes(t),
+                "recovery_gap_at": exit_recovery_gap_at(t),
+                "sl_exchange_order_id": sl_exchange_order_id(t),
+                "sl_protected_by": sl_protection_source(t),
             }
             if t_dict["is_shadow"]:
                 shadow_trades.append(t_dict)

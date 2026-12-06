@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "chosen": "03-observation-timeline.html",
+  "handoffs": {
+    "03-observation-timeline.html": {
+      "status": "in_progress",
+      "queued": false,
+      "sentAt": "2026-12-06T15:29:37.374Z",
+      "startedAt": "2026-12-06T16:02:49.164Z",
+      "implementedAt": null,
+      "feature": "odd/tasks/dashboard-operational-view.md",
+      "note": "Implementando la vista operativa en dashboard/static/index.html sobre el artboard 03"
+    }
+  }
+}
