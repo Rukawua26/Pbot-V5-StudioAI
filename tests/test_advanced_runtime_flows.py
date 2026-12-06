@@ -252,6 +252,7 @@ class AdvancedRuntimeFlowsTest(unittest.TestCase):
             "INTENT_EXPIRED",
         )
 
+    @patch("core.trade_entry.Config.RISK_PER_TRADE_PCT", 0.012)
     @patch("core.trade_entry.Config.MAX_RISK_USD", 20.0)
     @patch("core.trade_entry.Config.PAPER_MODE", False)
     @patch("core.trade_entry.send_telegram_msg")
@@ -287,7 +288,7 @@ class AdvancedRuntimeFlowsTest(unittest.TestCase):
         )
         bot.data_service = SimpleNamespace(sanitize_context=lambda ctx: ctx or {})
         bot.risk_engine = SimpleNamespace(
-            calculate_position_size=lambda **kwargs: (10.0, 1000.0),
+            calculate_position_size=lambda **kwargs: (5.0, 500.0),
             get_exit_levels=lambda **kwargs: (99.0, 120.0, "STD"),
             check_market_safety=lambda *_args, **_kwargs: (True, "OK", 80),
         )
@@ -299,13 +300,13 @@ class AdvancedRuntimeFlowsTest(unittest.TestCase):
                 return_value={
                     "id": "order-1",
                     "status": "open",
-                    "filled": 4.0,
+                    "filled": 2.0,
                     "average": 100.5,
                 }
             ),
             place_hard_sl=MagicMock(
                 return_value=_valid_hard_sl_ack(
-                    "SOL/USDT", "sell", 4.0, "sl-1", stop_price=99.0
+                    "SOL/USDT", "sell", 2.0, "sl-1", stop_price=99.0
                 )
             ),
         )
@@ -330,9 +331,9 @@ class AdvancedRuntimeFlowsTest(unittest.TestCase):
         self.assertIsNotNone(trade)
         self.assertEqual(trade.get("status"), "PARTIAL_FILL_PENDING")
         self.assertTrue(trade.get("partial_fill_pending"))
-        self.assertEqual(trade.get("amount"), 4.0)
-        self.assertEqual(trade.get("requested_amount"), 10.0)
-        self.assertEqual(trade.get("remaining_amount"), 6.0)
+        self.assertEqual(trade.get("amount"), 2.0)
+        self.assertEqual(trade.get("requested_amount"), 5.0)
+        self.assertEqual(trade.get("remaining_amount"), 3.0)
 
     @patch("core.trade_entry.Config.PAPER_MODE", True)
     @patch("core.trade_entry.Config.MAX_DIRECTIONAL_TRADES", 1)

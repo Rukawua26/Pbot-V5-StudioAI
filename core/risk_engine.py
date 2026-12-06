@@ -11,6 +11,20 @@ from tools.crash_predictor import CrashPredictor
 from tools.strategy import Strategy
 
 
+def combined_risk_budget_usd(balance: float, risk_fraction: float) -> float:
+    """Per-trade nominal risk budget: min(balance * risk fraction, enabled USD cap).
+
+    Pure arithmetic: callers validate that both inputs are finite and positive.
+    Shared by position sizing and the final REAL entry veto so both enforce the
+    same budget.
+    """
+    budget = balance * risk_fraction
+    max_risk_usd = float(getattr(Config, "MAX_RISK_USD", 0.0) or 0.0)
+    if max_risk_usd > 0:
+        budget = min(budget, max_risk_usd)
+    return budget
+
+
 def get_daily_pnl_pct(
     db_path, wallet_balance: float
 ) -> tuple[float | None, float | None]:
@@ -324,10 +338,7 @@ class RiskEngine:
             if risk_fraction <= 0:
                 return 0.0, -2
 
-            risk_budget_usd = balance * risk_fraction
-            max_risk_usd = float(getattr(Config, "MAX_RISK_USD", 0.0) or 0.0)
-            if max_risk_usd > 0:
-                risk_budget_usd = min(risk_budget_usd, max_risk_usd)
+            risk_budget_usd = combined_risk_budget_usd(balance, risk_fraction)
 
             raw_amount = risk_budget_usd / stop_distance
             if raw_amount <= 0:

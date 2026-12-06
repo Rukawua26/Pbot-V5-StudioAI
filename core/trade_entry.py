@@ -19,6 +19,7 @@ from core.reconciliation import (
 )
 from core.regime_tuning import get_sl_multiplier, get_tp_multiplier
 from core.risk.correlation_risk import compute_correlation_reduction
+from core.risk_engine import combined_risk_budget_usd
 from core.risk_policy import (
     evaluate_neutral_agent_vote_decision,
     evaluate_runtime_entry_decision,
@@ -180,6 +181,46 @@ def _optional_float_allow_negative(value: Any) -> float | None:
     except (TypeError, ValueError):
         return None
     return parsed if math.isfinite(parsed) else None
+
+
+def _is_real_entry(is_shadow: bool) -> bool:
+    """True only for live REAL entries (never PAPER or SHADOW)."""
+    return not is_shadow and not bool(getattr(Config, "PAPER_MODE", True))
+
+
+def _real_invalid_inputs(**fields: Any) -> list[str]:
+    """Names of REAL financial inputs that are not finite positive numbers."""
+    return [
+        name
+        for name, value in fields.items()
+        if _optional_positive_finite_float(value) is None
+    ]
+
+
+def _real_stop_distance(price: Any, sl_val: Any) -> float | None:
+    entry = _optional_positive_finite_float(price)
+    stop = _optional_positive_finite_float(sl_val)
+    if entry is None or stop is None:
+        return None
+    return abs(entry - stop)
+
+
+def _real_input_veto(bot, symbol: str, side: str, invalid: list[str], site: str) -> str:
+    """Log and emit the fail-closed REAL input veto; returns its reason."""
+    bot.log(
+        f"\U0001f6ab REAL_RISK_INPUT_INVALID {symbol}: {','.join(invalid)} invalidos ({site})"
+    )
+    append_execution_event(
+        bot,
+        "REAL_RISK_INPUT_INVALID",
+        {
+            "symbol": symbol,
+            "side": side,
+            "invalid_fields": list(invalid),
+            "site": site,
+        },
+    )
+    return "REAL_RISK_INPUT_INVALID"
 
 
 def _evaluate_risk_reward_filter(
@@ -356,6 +397,16 @@ def execute_order(
         return _discard_pending_signal(neutral_decision.reason)
     current_leverage = _clamp_leverage_1_to_10(getattr(Config, "LEVERAGE", 10))
 
+    # REAL fails closed on a missing/non-finite balance (zero/negative balance keeps
+    # the INSUFFICIENT_BALANCE veto below).
+    if (
+        _is_real_entry(is_shadow)
+        and _optional_float_allow_negative(bot.balance) is None
+    ):
+        return _discard_pending_signal(
+            _real_input_veto(bot, symbol, side, ["balance"], "balance")
+        )
+
     max_notional_possible = bot.balance * current_leverage
     if max_notional_possible < min_notional:
         bot.log(
@@ -422,6 +473,13 @@ def execute_order(
         if not getattr(Config, "PAPER_MODE", True) and not is_shadow:
             bot.log(f"🚫 ABORTO {symbol}: fallo refresh precio en modo REAL")
             return _discard_pending_signal(f"STALE_PRICE_ABORT ({error})")
+
+    if _is_real_entry(is_shadow):
+        invalid_price = _real_invalid_inputs(price=price)
+        if invalid_price:
+            return _discard_pending_signal(
+                _real_input_veto(bot, symbol, side, invalid_price, "price")
+            )
 
     with bot.db_lock:
         genes = (context or {}).get("sl_genes")
@@ -666,6 +724,17 @@ def execute_order(
             f"\U0001f4d5 CORRELATION RISK {symbol}: size \u00d7 {corr_mult:.2f} "
             f"(\u03c1={mean_corr:.3f}, n={len(corr_details)})"
         )
+
+    if _is_real_entry(is_shadow):
+        invalid_sizing = _real_invalid_inputs(
+            stop=sl_val, stop_distance=_real_stop_distance(price, sl_val)
+        )
+        if _optional_float_allow_negative(amount) is None:
+            invalid_sizing.append("amount")
+        if invalid_sizing:
+            return _discard_pending_signal(
+                _real_input_veto(bot, symbol, side, invalid_sizing, "sizing")
+            )
 
     bot.log(
         f"\U0001f4ca [{sizing_label}] Balance: ${bot.balance:.2f} | Conf: {confidence_score:.1f}% | "
@@ -1021,6 +1090,53 @@ def execute_order(
             _safe_update_signal_alert_status(bot, entry_client_order_id, "VETOED")
             _drop_pending_intent()
             return "FINAL_RISK_TOO_HIGH"
+
+        # S4/S8: REAL final nominal risk (after overrides, multipliers and any
+        # exchange-minimum sizing) must fit the same combined budget used by sizing.
+        if _is_real_entry(is_shadow):
+            invalid_final = _real_invalid_inputs(
+                balance=bot.balance,
+                price=price,
+                stop=sl_val,
+                stop_distance=_real_stop_distance(price, sl_val),
+                amount=amount,
+                notional=calculated_position_size,
+            )
+            # Fail closed on a missing/non-finite/non-positive fraction, then use
+            # the narrowed float (a None value already landed in invalid_final).
+            risk_fraction = _optional_positive_finite_float(
+                getattr(Config, "RISK_PER_TRADE_PCT", None)
+            )
+            if risk_fraction is None:
+                invalid_final.append("risk_fraction")
+            if risk_fraction is None or invalid_final:
+                _safe_update_signal_alert_status(bot, entry_client_order_id, "VETOED")
+                _drop_pending_intent()
+                return _real_input_veto(bot, symbol, side, invalid_final, "final")
+            risk_budget_usd = combined_risk_budget_usd(
+                float(bot.balance), risk_fraction
+            )
+            # Relative slack only absorbs float rounding of amount * distance.
+            if final_risk_usd > risk_budget_usd * (1.0 + 1e-9):
+                bot.log(
+                    f"🚫 FINAL_RISK_BUDGET_EXCEEDED {symbol}: "
+                    f"${final_risk_usd:.4f} > ${risk_budget_usd:.4f}"
+                )
+                append_execution_event(
+                    bot,
+                    "REAL_RISK_BUDGET_VETO",
+                    {
+                        "symbol": symbol,
+                        "side": side,
+                        "final_risk_usd": float(final_risk_usd),
+                        "risk_budget_usd": float(risk_budget_usd),
+                        "notional_usd": float(final_usd),
+                        "amount": float(amount),
+                    },
+                )
+                _safe_update_signal_alert_status(bot, entry_client_order_id, "VETOED")
+                _drop_pending_intent()
+                return "FINAL_RISK_BUDGET_EXCEEDED"
 
         fees = 0.001
         spread_cost = (context or {}).get("spread", 0.0)
