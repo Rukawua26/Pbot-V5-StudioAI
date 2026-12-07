@@ -120,6 +120,17 @@ Keep each behavior in its own tested and independently verified work-unit commit
   Native review and commit pending; private file remains unread/unchanged/unstaged.
   Fail closed on unsupported isolation; documented installed-public-software trust boundary.
   Risk: item 2 (filesystem/network containment), item 5 (test execution environment).
+- T6: S2/S3/S6 follow-ups from the T5c native review (`review-bbad76bb8fae6328`, approved,
+  advisories only; separate later work, never a reason to re-run T5c): require a non-empty
+  `fetched_id` before cancelling an orphan (`R2-001`); prefer the provable recorded coid over the
+  pending reservation at the existing-stop skip site (`R1-orphan-coid-precedence`,
+  `R3-existing-site-coid-precedence`); treat an already-terminal verified orphan as resolved
+  instead of halting (`R3-orphan-terminal-status-halt`, `R4-001`); skip only the occupied record
+  instead of aborting bootstrap reconciliation, or halt visibly (`R1-bootstrap-conflict-skip`,
+  `R2-002`); reconcile the guarded owned-stop persist skip site too (`R4-002`); pin the
+  own-coid provenance invariant with a test (`R1-own-coid-invariant`); align the wallet trigger
+  reference with the exchange trigger price (`R1-markprice-not-exchange-trigger-reference`).
+  Commit: pending. Risk: item 2.
 
 - T5: S2/S3/S5/S6/S9, route bounded worker per unit (sequential: T5a and T5c share
   `core/bot_wallet_sync.py`) + independent verifier + native review per commit, commit: pending -
