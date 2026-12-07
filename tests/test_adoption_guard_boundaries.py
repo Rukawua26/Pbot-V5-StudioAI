@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 from config import Config
 from core.bot_wallet_sync import (
     _adoption_boundary_open,
+    _reconcile_orphan_stop_after_close,
     classify_adoption_stops,
     sync_wallet,
 )
@@ -206,10 +207,12 @@ class AdoptionGuardBoundaryTest(unittest.TestCase):
             ]
         )
         sync_wallet(bot)
-        self.assertEqual(calls[2], ("place", 99.5))
-        self.assertEqual(calls[3], ("save", "BTC/USDT"))
+        # T5c: the known superseded stop is recorded through the guarded
+        # persist (one extra save) before the replacement is placed.
+        self.assertEqual(calls[3], ("place", 99.5))
+        self.assertEqual(calls[4], ("save", "BTC/USDT"))
         self.assertEqual(
-            sorted(c[1] for c in calls[4:]), ["weak-a", "weak-b", "weak-c"]
+            sorted(c[1] for c in calls[5:]), ["weak-a", "weak-b", "weak-c"]
         )
 
     def test_close_after_place_leaves_no_resurrected_row(self):
@@ -218,13 +221,21 @@ class AdoptionGuardBoundaryTest(unittest.TestCase):
         )
         sync_wallet(bot)
         at = [i for i, c in enumerate(calls) if c[0] == "place"]
-        self.assertEqual(at, [2])
+        self.assertEqual(at, [3])
         self.assertEqual(
             [c for c in calls[at[0] + 1 :] if c[0] in ("save", "cancel")], []
         )
         self.assertNotIn("BTC/USDT", bot.active_trades)
-        self.assertFalse(bot.is_paused)
-        self.assertFalse(bot.halt_system_active)
+        # T5c: the in-flight stop must not stay unowned; this fixture's close
+        # leaves the exchange position open, so reconciliation is ambiguous
+        # and fails closed (HALT + manual record, never a blind cancel).
+        self.assertTrue(bot.is_paused)
+        self.assertTrue(bot.halt_system_active)
+        reasons = [
+            call.args[2].get("reason")
+            for call in bot.brain.save_error_snapshot.call_args_list
+        ]
+        self.assertIn("ORPHAN_INFLIGHT_STOP_EXPOSURE_STILL_OPEN", reasons)
 
     def test_close_at_each_boundary_stops_before_the_next_write(self):
         real = _adoption_boundary_open
@@ -241,9 +252,11 @@ class AdoptionGuardBoundaryTest(unittest.TestCase):
             "antes de buscar el SL de reemplazo": [
                 ("save", "BTC/USDT"),
                 ("save", "BTC/USDT"),
+                ("save", "BTC/USDT"),
                 ("delete", "BTC/USDT"),
             ],
             "antes de colocar el HARD SL": [
+                ("save", "BTC/USDT"),
                 ("save", "BTC/USDT"),
                 ("save", "BTC/USDT"),
                 ("delete", "BTC/USDT"),
@@ -251,10 +264,12 @@ class AdoptionGuardBoundaryTest(unittest.TestCase):
             "tras colocar el HARD SL": [
                 ("save", "BTC/USDT"),
                 ("save", "BTC/USDT"),
+                ("save", "BTC/USDT"),
                 ("place", 99.5),
                 ("delete", "BTC/USDT"),
             ],
             "antes de cancelar los stops superseded": [
+                ("save", "BTC/USDT"),
                 ("save", "BTC/USDT"),
                 ("save", "BTC/USDT"),
                 ("place", 99.5),
@@ -282,7 +297,13 @@ class AdoptionGuardBoundaryTest(unittest.TestCase):
                     sync_wallet(bot)
                 self.assertEqual(calls, expected[target])
                 self.assertNotIn("BTC/USDT", bot.active_trades)
-                self.assertFalse(bot.halt_system_active)
+                if target == "tras colocar el HARD SL":
+                    # T5c: a stop accepted in flight must not stay unowned;
+                    # the fixture keeps the exchange position open, so the
+                    # orphan reconciliation fails closed instead of cancelling.
+                    self.assertTrue(bot.halt_system_active)
+                else:
+                    self.assertFalse(bot.halt_system_active)
 
     # T5a: retained-stop, repair-reservation and existing-stop saves must check
     # the live record, mutate and save inside ONE ``bot.lock`` acquisition
@@ -326,6 +347,31 @@ class AdoptionGuardBoundaryTest(unittest.TestCase):
             return orders
 
         bot.execution.fetch_open_orders = _book
+
+    def test_owned_stop_id_is_only_recorded_inside_the_window_guard(self):
+        # R1-owned-stop-id-mutation-outside-guard: the superseded stop id used
+        # to be written on the captured record outside any guard; a status
+        # moved by a close must leave the live record untouched.
+        bot, calls = self._bot(open_orders=[_stop("weak", 96.0)])
+
+        def _move():
+            bot.active_trades["BTC/USDT"]["status"] = "CLOSING_INITIATED"
+
+        real_classify = classify_adoption_stops
+
+        def _classify(*args, **kwargs):
+            result = real_classify(*args, **kwargs)
+            _move()
+            return result
+
+        with patch("core.bot_wallet_sync.classify_adoption_stops", _classify):
+            sync_wallet(bot)
+        trade = bot.active_trades["BTC/USDT"]
+        self.assertEqual(calls, [("save", "BTC/USDT")])
+        self.assertEqual(trade["status"], "CLOSING_INITIATED")
+        self.assertIsNone(trade.get("sl_exchange_order_id"))
+        bot.execution.place_hard_sl.assert_not_called()
+        bot.execution.cancel_order.assert_not_called()
 
     def test_close_after_guard_does_not_resurrect_retained_stop(self):
         bot, calls = self._bot(open_orders=[_stop("sl-ext", 99.55)])
@@ -373,7 +419,10 @@ class AdoptionGuardBoundaryTest(unittest.TestCase):
             "antes de reservar el clientOrderId de reparación", self._close
         ):
             sync_wallet(bot)
-        self.assertEqual(calls, [("save", "BTC/USDT"), ("delete", "BTC/USDT")])
+        self.assertEqual(
+            calls,
+            [("save", "BTC/USDT"), ("save", "BTC/USDT"), ("delete", "BTC/USDT")],
+        )
         self.assertNotIn("BTC/USDT", bot.active_trades)
         bot.execution.place_hard_sl.assert_not_called()
 
@@ -384,18 +433,51 @@ class AdoptionGuardBoundaryTest(unittest.TestCase):
             sync_wallet(bot)
         self.assertEqual(
             calls,
-            [("save", "BTC/USDT"), ("save", "BTC/USDT"), ("delete", "BTC/USDT")],
+            [
+                ("save", "BTC/USDT"),
+                ("save", "BTC/USDT"),
+                ("save", "BTC/USDT"),
+                ("delete", "BTC/USDT"),
+            ],
         )
         self.assertNotIn("BTC/USDT", bot.active_trades)
         bot.execution.place_hard_sl.assert_not_called()
         bot.execution.cancel_order.assert_not_called()
+        # T5c (R1-001): the replacement stays in the book unowned; the
+        # fixture's exposure stays open, so reconciliation fails closed.
+        self.assertTrue(bot.halt_system_active)
+
+    def test_orphan_reconcile_never_cancels_without_a_coid_the_bot_sent(self):
+        # Identity must come from a clientOrderId this bot sent, never from the
+        # exchange order itself: otherwise a manual stop could be cancelled. With
+        # no provable coid the reconcile must fail closed.
+        bot, calls = self._bot()
+        bot.execution.fetch_positions = lambda: []
+        bot.execution.fetch_order_by_client_id = MagicMock(
+            return_value={
+                "id": "sl-user",
+                "clientOrderId": "user-coid-1",
+                "status": "open",
+                "amount": 10.0,
+                "stopPrice": 99.9,
+            }
+        )
+        _reconcile_orphan_stop_after_close(
+            bot, "BTC/USDT", _stop("sl-user", 99.9), "", "el SL existente"
+        )
+        bot.execution.cancel_order.assert_not_called()
+        bot.execution.fetch_order_by_client_id.assert_not_called()
+        self.assertTrue(bot.halt_system_active)
+        snapshots = str(bot.brain.save_error_snapshot.call_args_list)
+        self.assertIn("ORPHAN_INFLIGHT_STOP_IDENTITY_UNVERIFIED", snapshots)
 
     def test_live_writes_share_one_ascending_lock_pair_without_network(self):
         # Retained flow: adoption save + retained save; repair flow: adoption save,
         # pending reservation and existing-stop save (then the stale cancel).
         cases = {
             "retained": ([_stop("sl-ext", 99.55)], 2, None),
-            "repair": (None, 3, "sl-repl"),
+            # T5c: section C + owned-stop persist + reservation + existing stop.
+            "repair": (None, 4, "sl-repl"),
         }
         for name, (orders, saves, sl_id) in cases.items():
             with self.subTest(name):
@@ -419,6 +501,192 @@ class AdoptionGuardBoundaryTest(unittest.TestCase):
                     bot.active_trades["BTC/USDT"]["sl_exchange_order_id"],
                     sl_id or "sl-ext",
                 )
+
+    # T5c (R3-orphan-inflight-stop): a close that completes while the
+    # replacement is in flight cancels only the orders it knows; a stop the
+    # exchange accepted afterwards survives unowned. Reconcile the EXACT
+    # returned identity (exposure first, then fetch by the clientOrderId this
+    # bot sent, cancel only that order), else HALT for manual reconciliation.
+
+    def test_reservation_and_existing_stop_never_overwrite_a_moved_status(self):
+        # R3-require-open-sites-unpinned: both sites persist only for the
+        # still-OPEN captured record, in both directions (status moved before
+        # the boundary guard, and after it, inside the persist's own check).
+        # R2-001/R3-skip-log-conflates-causes: the skip log names the observed
+        # cause instead of always saying the trade was closed.
+        for site, boundary in (
+            ("reservation", "antes de reservar el clientOrderId de reparación"),
+            ("existing_stop", "antes de adoptar el SL existente"),
+        ):
+            for direction in ("before the guard", "after the guard"):
+                with self.subTest(site=site, direction=direction):
+                    self._pin()
+                    bot, calls = self._bot(open_orders=[_stop("weak", 96.0)])
+                    if site == "existing_stop":
+                        self._book_with_replacement(bot)
+
+                    def _move():
+                        bot.active_trades["BTC/USDT"]["status"] = "CLOSING_INITIATED"
+
+                    if direction.startswith("before"):
+                        real_classify = classify_adoption_stops
+
+                        def _classify(*args, **kwargs):
+                            result = real_classify(*args, **kwargs)
+                            _move()
+                            return result
+
+                        ctx = patch(
+                            "core.bot_wallet_sync.classify_adoption_stops", _classify
+                        )
+                    else:
+                        ctx = self._after_guard(boundary, _move)
+                    with ctx:
+                        sync_wallet(bot)
+                    trade = bot.active_trades["BTC/USDT"]
+                    self.assertEqual(trade["status"], "CLOSING_INITIATED")
+                    bot.execution.place_hard_sl.assert_not_called()
+                    messages = [
+                        str(call.args[0])
+                        for call in bot.log.call_args_list
+                        if call.args
+                    ]
+                    if direction.startswith("before"):
+                        # The owned-stop persist itself skips: one save only.
+                        self.assertEqual(calls, [("save", "BTC/USDT")])
+                        self.assertIsNone(trade.get("sl_exchange_order_id"))
+                        self.assertFalse(bot.halt_system_active)
+                    elif site == "reservation":
+                        self.assertEqual(
+                            calls,
+                            [("save", "BTC/USDT"), ("save", "BTC/USDT")],
+                        )
+                        self.assertFalse(bot.halt_system_active)
+                        self.assertTrue(
+                            any(
+                                "estado ya no es OPEN" in m and "CLOSING_INITIATED" in m
+                                for m in messages
+                            ),
+                            messages,
+                        )
+                    else:
+                        # The existing stop is left unowned: reconciliation
+                        # finds the fixture's exposure still open and halts.
+                        self.assertEqual(
+                            calls,
+                            [
+                                ("save", "BTC/USDT"),
+                                ("save", "BTC/USDT"),
+                                ("save", "BTC/USDT"),
+                            ],
+                        )
+                        bot.execution.cancel_order.assert_not_called()
+                        self.assertTrue(bot.halt_system_active)
+                        self.assertTrue(
+                            any(
+                                "estado ya no es OPEN" in m and "CLOSING_INITIATED" in m
+                                for m in messages
+                            ),
+                            messages,
+                        )
+
+    def _closed_wallet(self, bot, flat_after_close):
+        state = {"closed": False}
+
+        def _positions():
+            return [] if flat_after_close and state["closed"] else POS
+
+        def _close():
+            state["closed"] = True
+            self._close()
+
+        bot.execution.fetch_positions = _positions
+        return _close
+
+    def _fetch_by_coid_bot(self, bot):
+        fetched = []
+
+        def _fetch(symbol, coid):
+            fetched.append(str(coid))
+            return {
+                "id": "sl-new",
+                "symbol": symbol,
+                "type": "STOP_MARKET",
+                "side": "SELL",
+                "reduceOnly": True,
+                "amount": 10.0,
+                "stopPrice": 99.5,
+                "clientOrderId": coid,
+                "status": "open",
+            }
+
+        bot.execution.fetch_order_by_client_id = MagicMock(side_effect=_fetch)
+        return fetched
+
+    def _close_at_placement_boundary(self, close):
+        real = _adoption_boundary_open
+
+        def _hook(b, key, symbol, trade, boundary):
+            value = real(b, key, symbol, trade, boundary)
+            if boundary == "tras colocar el HARD SL":
+                close()
+                return False
+            return value
+
+        return patch("core.bot_wallet_sync._adoption_boundary_open", side_effect=_hook)
+
+    def test_close_during_placement_cancels_the_exact_orphan_stop(self):
+        bot, calls = self._bot(open_orders=[_stop("weak", 96.0)])
+        close = self._closed_wallet(bot, flat_after_close=True)
+        fetched = self._fetch_by_coid_bot(bot)
+        with self._close_at_placement_boundary(close):
+            with patch("core.bot_wallet_sync.append_execution_event") as events:
+                sync_wallet(bot)
+        self.assertEqual([c for c in calls if c[0] == "place"], [("place", 99.5)])
+        self.assertEqual([c for c in calls if c[0] == "cancel"], [("cancel", "sl-new")])
+        self.assertEqual(len(fetched), 1)
+        self.assertTrue(fetched[0])
+        self.assertNotIn("BTC/USDT", bot.active_trades)
+        self.assertFalse(bot.is_paused)
+        names = [call.args[1] for call in events.call_args_list]
+        self.assertIn("ORPHAN_INFLIGHT_STOP_CANCELLED", names)
+
+    def test_close_during_placement_with_open_exposure_halts_without_cancel(self):
+        bot, calls = self._bot(open_orders=[_stop("weak", 96.0)])
+        close = self._closed_wallet(bot, flat_after_close=False)
+        with self._close_at_placement_boundary(close):
+            sync_wallet(bot)
+        self.assertEqual([c for c in calls if c[0] == "place"], [("place", 99.5)])
+        self.assertEqual([c for c in calls if c[0] == "cancel"], [])
+        self.assertNotIn("BTC/USDT", bot.active_trades)
+        self.assertTrue(bot.is_paused)
+        self.assertTrue(bot.integrity_lock_active)
+        self.assertTrue(bot.halt_system_active)
+        reasons = [
+            call.args[2].get("reason")
+            for call in bot.brain.save_error_snapshot.call_args_list
+        ]
+        self.assertIn("ORPHAN_INFLIGHT_STOP_EXPOSURE_STILL_OPEN", reasons)
+
+    def test_close_during_placement_cancel_failure_halts_for_manual_review(self):
+        bot, calls = self._bot(open_orders=[_stop("weak", 96.0)])
+        close = self._closed_wallet(bot, flat_after_close=True)
+        fetched = self._fetch_by_coid_bot(bot)
+        bot.execution.cancel_order = MagicMock(
+            side_effect=RuntimeError("cancel endpoint down")
+        )
+        with self._close_at_placement_boundary(close):
+            sync_wallet(bot)
+        self.assertEqual(len(fetched), 1)
+        self.assertNotIn("BTC/USDT", bot.active_trades)
+        self.assertTrue(bot.is_paused)
+        self.assertTrue(bot.integrity_lock_active)
+        self.assertTrue(bot.halt_system_active)
+        reasons = [
+            call.args[2].get("reason")
+            for call in bot.brain.save_error_snapshot.call_args_list
+        ]
+        self.assertIn("ORPHAN_INFLIGHT_STOP_CANCEL_FAILED", reasons)
 
 
 if __name__ == "__main__":

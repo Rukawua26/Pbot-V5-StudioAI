@@ -138,6 +138,22 @@ se registra como proteccion (id y su trigger real como `sl`), HALT con
 (`most_protective_verified_stop`); sin stop verificado el fail-safe no cambia.
 - PAPER/SHADOW no adoptan posiciones: `sync_wallet` sale temprano en PAPER y la reconciliacion
 bootstrap exige un adapter real-capable.
+- Un booleano de verificacion (`protection_verified`) se deriva de una verificacion de cobertura
+total exitosa (trigger legible + posicion completa + plan), nunca de la mera presencia de un id:
+un reemplazo fallido deja el id apuntando al stop parcial mientras el trade queda
+`HARD_SL_UNPROTECTED` (T5c/`R3-false-protection-report`).
+- Una excepcion durante la colocacion NO es un rechazo explicito: el resultado es desconocido
+(timeout pudo ser aceptado) y falla cerrado (fail-safe + HALT + snapshot
+`ORPHAN_HARD_SL_ATTACH_EXCEPTION`), nunca degrada a un registro OPEN con fallback (T5c/
+`R4-ambiguous-placement-exception-degrades-open`).
+- Un stop aceptado en vuelo durante un cierre se reconcilia por su identidad exacta devuelta
+(exposicion primero; `fetch_order_by_client_id` con el clientOrderId propio; cancelar solo esa
+orden), y ante cualquier ambiguedad HALT + snapshot para resolucion manual: nunca cancelar stops
+arbitrarios ni reintentar la colocacion (T5c/`R3-orphan-inflight-stop`, `_reconcile_orphan_stop_after_close`).
+- El juicio final de sobre-presupuesto sobre el stop retenido se propaga al registro guardado
+(`adoption_risk_budget_exceeded`) en los tres sitios de retencion, y todo sitio de retencion fija
+`sl` al trigger real retenido, tambien dentro de presupuesto (T5c/`R4-retained-halt-flag`,
+`R4-retained-within-budget-sl-target-asymmetry`).
 
 ### 2026-12-07 - REAL: el riesgo nominal final respeta el presupuesto combinado
 

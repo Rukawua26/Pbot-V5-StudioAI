@@ -135,7 +135,8 @@ Keep each behavior in its own tested and independently verified work-unit commit
     HALT a position whose actual retained stop is within budget (`R3-negative-wallet-stop`,
     `R3-crossed-budget-stop`, `R3-false-over-budget-halt`). A crossed budget target keeps verified
     protection + HALT (S3); never moves a stop outward and calls it compliant.
-  - T5c: `protection_verified` comes from a successful full-coverage verification, not from the
+  - T5c (IMPLEMENTED, L29; local gates green, independent verification + native review + commit
+    pending): `protection_verified` comes from a successful full-coverage verification, not from the
     presence of a stop id (`R3-false-protection-report`); a stop the exchange accepted after the
     adoption window closed is reconciled by its exact returned identity, else HALT for manual
     resolution - never cancel arbitrary stops, never retry placement (`R3-orphan-inflight-stop`).
@@ -166,6 +167,88 @@ Keep each behavior in its own tested and independently verified work-unit commit
   Risk: item 2 (REAL protection guards), item 4 (adoption/close races).
 
 ## Log
+- L29: T5c (S2/S3/S5/S6/S9) closed the last T5 unit: the T2 review findings still open plus the
+  T5b-review R4s and the T5a advisories. Per finding:
+  A) `R3-false-protection-report` (wallet report site): `protection_verified` was
+  `bool(trade["sl_exchange_order_id"])`. With a 100-unit position, a one-unit existing stop and a
+  failed replacement the trade stayed `HARD_SL_UNPROTECTED` while the over-budget event said
+  protection verified: presence of an id is not verification, the failed replacement leaves the id
+  pointing at the partial stop. Fix: verified protection = plan available AND (a retained stop whose
+  readable trigger covers the whole position, re-checked via
+  `most_protective_verified_stop([retained], side, amount)`, or a placement outcome the flow itself
+  validated: `_ensure_hard_sl_attached` now reports `coverage_verified` on the ACK-validated
+  placement and on the verified existing-stop branch through the always-dict `fallback` context).
+  RED `True is not false` (`test_over_budget_failed_replacement_reports_unverified_protection`);
+  GREEN with the fix (24 wallet tests OK).
+  B) `R3-orphan-inflight-stop` + `R1-001` (same orphan class): a close completing while the
+  replacement was in flight cancels only the orders it knows, so a stop the exchange accepted
+  afterwards survived live with no owner (post-place window fail, post-place save skip, and the
+  existing-stop persist skip). Fix: `_reconcile_orphan_stop_after_close` at the three skip sites:
+  exchange exposure first; flat -> identify the EXACT order by the clientOrderId this bot sent
+  (`fetch_order_by_client_id`, id+coid match, live status) and cancel only that order
+  (`ORPHAN_INFLIGHT_STOP_CANCELLED`); exposure open/unknown, identity unverifiable, lookup or
+  cancel failure -> HALT + WALLET_SYNC_HALT snapshot (`ORPHAN_INFLIGHT_STOP_*`) for manual
+  reconciliation. Never cancels arbitrary stops, never retries placement, no network inside locks.
+  RED 3 failures (no cancel `[('cancel','sl-new')]`, no halt `False is not true`, no identity lookup
+  `0 != 1`); a targeted revert of only the existing-stop site re-failed its 2 pinning tests
+  (`False is not true`), file restored md5-identical; GREEN 3 new tests + updated close-at-boundary
+  expectations (the fixture close leaves the exchange position open, which is exactly the ambiguous
+  fail-closed case).
+  C) `R4-ambiguous-placement-exception-degrades-open` (bootstrap except branch, T5b-introduced):
+  ANY exception from placement - including a network timeout whose outcome is unknown - was treated
+  as a rejected replacement when a fallback stop existed, degrading to a retained-fallback OPEN
+  record. Fix: an exception always fails closed (fail-safe `ADOPTED_UNPROTECTED` + integrity HALT +
+  `ORPHAN_HARD_SL_ATTACH_EXCEPTION` snapshot, now carrying the `sl_client_order_id` for manual
+  reconciliation); only an invalid ACK keeps the fallback. RED `'OPEN' != 'ADOPTED_UNPROTECTED'`;
+  GREEN; the explicit-rejection fallback behavior is unchanged (existing tests green).
+  D) `R4-retained-halt-flag-not-propagated` (both paths): the per-trade marker
+  `adoption_risk_budget_exceeded` was set only from the plan verdict, so a retained/fallback stop
+  judged over budget on its own trigger HALTed without the saved record carrying the marker. Fix:
+  bootstrap `_retain_existing_stop` sets it before its save when `stop_over`; wallet
+  `_record_retained` and `_record_fallback` set it inside the atomic mutate (the adoption caller
+  passes `_judge(verified)` as `fallback["over_budget"]`). RED `None is not true` on both paths;
+  GREEN.
+  E) `R4-bootstrap-retain-two-phase-write`: `_retain_existing_stop` wrote `active_trades` under
+  `bot.lock` and saved under a separate `bot.db_lock`. Fix: T5a discipline - check before write
+  (never overwrite a different concurrent record), record and save inside ONE `bot.lock` with
+  `bot.db_lock` nested. RED save-time probe `[(True, False)] != [(True, True)]`; GREEN.
+  F) `R4-retained-within-budget-sl-target-asymmetry`: the wallet classify-retained branch kept the
+  planned budget target as `sl` while the other two retention sites recorded the real trigger. Fix:
+  `_record_retained` pins `sl` to the retained trigger whenever readable, within budget too. RED
+  against HEAD core `99.5 != 99.55` (in-place swap with md5-verified restore); GREEN.
+  G) T5a review advisories: `R1-owned-stop-id-mutation-outside-guard` -
+  `trade["sl_exchange_order_id"] = owned_stop_id` moved into
+  `_persist_live_trade(require_open=True)` right after classification (a closed/moved record is
+  never mutated and the adoption stops; RED `'weak' is not None`);
+  `R3-require-open-sites-unpinned` - moved-status tests in both directions at the reservation and
+  existing-stop sites (`test_reservation_and_existing_stop_never_overwrite_a_moved_status`);
+  `R2-001`/`R3-skip-log-conflates-causes` - `_persist_live_trade` names the observed skip cause
+  (record deleted/replaced vs status moved, with the status value) instead of always saying the
+  trade was closed (RED on the message assertions).
+  Expected sequences in `tests/test_adoption_guard_boundaries.py` gained the owned-stop save and the
+  fail-closed HALT at the two reconcile skip sites: every updated expectation documents intended
+  T5c behavior; no test was weakened. PAPER/SHADOW untouched (`test_paper_mode_adopts_nothing`,
+  `test_shadow_trade_is_not_adopted` green); client ids unchanged; no non-idempotent retries; no
+  network inside locks (`test_live_writes_share_one_ascending_lock_pair_without_network` now pins
+  the 4 repair-flow saves). Checks: 5 suites 153 tests RC0 re-run after formatting
+  (adoption_risk_budget 52, adoption_guard_boundaries 15, reconciliation 42, wallet_sync_sl_recovery
+  31, shadow_wallet_runtime 13); `ruff check core/ tests/` RC0; `ruff format --check core/ tests/`
+  RC0 (304 files, the 4 touched files formatted); `MYPYPATH=. mypy --explicit-package-bases core/`
+  RC0 (139); `tools/check_no_silent_pass.py` OK; `tools/recovery_drill.py` 4/4 RC0. Rules added to
+  `docs/engineering/memoria-tecnica.md`. Out of scope kept out: R1-markprice reference alignment,
+  adapter rounding warning. Diff ~670 lines (core 252, tests 415) vs the 400 target: no test was
+  weakened; the parent decides acceptance. Full suite, independent verification, native review and
+  commit remain parent-owned.
+  T5c independent verification closed A, C, D, E, F and G but blocked B at site 1: the reconcile
+  call passed `_order_client_id(existing_sl) or pending_coid`, i.e. the clientOrderId read FROM the
+  exchange order, making the identity check self-referential; reproduced cancel of a user manual
+  stop `sl-user` (coid `user-coid-1`) after a close. Fix: site 1 passes only a coid this bot can
+  prove it sent - the pending repair coid, or the trade-recorded coid when the booked order id
+  matches the recorded one; otherwise none, and the helper fails closed with
+  ORPHAN_INFLIGHT_STOP_IDENTITY_UNVERIFIED. Test
+  `test_orphan_reconcile_never_cancels_without_a_coid_the_bot_sent`. Open advisory from the same
+  verification: the atomic write landed only in `_retain_existing_stop`; the ACK-valid, failsafe
+  and exception writes still use two phases (pre-existing, same class as L24).
 - L28: T5b (S2/S3/S5/S6/S9) budget planner hardened (`R3-negative-wallet-stop`,
   `R3-crossed-budget-stop`, `R3-false-over-budget-halt`). Root cause (`core/reconciliation.py`
   `plan_adoption_stop`): the target was `entry -/+ budget/amount` with no bounds: nonpositive for

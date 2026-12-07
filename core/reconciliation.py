@@ -990,10 +990,26 @@ def reconcile_bootstrap_state(bot):
                     or adopted_trade["sl_client_order_id"]
                 )
                 adopted_trade["status"] = "OPEN"
+                if stop_over:
+                    # The final judgment is on the retained stop: the saved
+                    # record carries the per-trade over-budget marker, not
+                    # only the plan verdict (R4-retained-halt-flag).
+                    adopted_trade["adoption_risk_budget_exceeded"] = True
+                # One bot.lock acquisition with bot.db_lock nested (ascending
+                # order, T5a discipline), checked before the write: the record
+                # and its persisted row appear together, and a concurrent
+                # writer is never overwritten.
                 with bot.lock:
+                    existing = bot.active_trades.get(trade_key)
+                    if existing is not None and existing is not adopted_trade:
+                        bot.log(
+                            f"↩️ {symbol}: otro registro ya ocupa {trade_key}; "
+                            "no se sobrescribe el stop retenido."
+                        )
+                        return
                     bot.active_trades[trade_key] = adopted_trade
-                with bot.db_lock:
-                    bot.brain.save_active_trade_state(trade_key, adopted_trade)
+                    with bot.db_lock:
+                        bot.brain.save_active_trade_state(trade_key, adopted_trade)
                 if stop_over:
                     halt_adoption_risk_budget(
                         bot,
@@ -1109,22 +1125,28 @@ def reconcile_bootstrap_state(bot):
                     )
             except Exception as e:
                 bot.log(f"⚠️ No se pudo adjuntar SL para huérfana {symbol}: {e}")
-                if fallback_stop is not None:
-                    keep_fallback = True
-                else:
-                    bot.is_paused = True
-                    bot.integrity_lock_active = True
-                    setattr(bot, "halt_system_active", True)
-                    adopted_trade["status"] = "ADOPTED_UNPROTECTED"
-                    with bot.lock:
-                        bot.active_trades[trade_key] = adopted_trade
-                    with bot.db_lock:
-                        bot.brain.save_active_trade_state(trade_key, adopted_trade)
-                        bot.brain.save_error_snapshot(
-                            symbol,
-                            "ORPHAN_HARD_SL_ATTACH_EXCEPTION",
-                            {"error": str(e)[:220], "sl": sl, "amount": amount},
-                        )
+                # An exception is NOT an explicit rejection: the placement
+                # outcome is UNKNOWN (a timeout may have been accepted), so it
+                # fails closed even when a verified fallback stop exists.
+                # An invalid ACK keeps the fallback above; never this branch.
+                bot.is_paused = True
+                bot.integrity_lock_active = True
+                setattr(bot, "halt_system_active", True)
+                adopted_trade["status"] = "ADOPTED_UNPROTECTED"
+                with bot.lock:
+                    bot.active_trades[trade_key] = adopted_trade
+                with bot.db_lock:
+                    bot.brain.save_active_trade_state(trade_key, adopted_trade)
+                    bot.brain.save_error_snapshot(
+                        symbol,
+                        "ORPHAN_HARD_SL_ATTACH_EXCEPTION",
+                        {
+                            "error": str(e)[:220],
+                            "sl": sl,
+                            "amount": amount,
+                            "sl_client_order_id": sl_coid,
+                        },
+                    )
 
             if keep_fallback and fallback_stop is not None:
                 _retain_existing_stop(fallback_stop)

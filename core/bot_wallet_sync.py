@@ -280,6 +280,89 @@ def _cancel_stale_sl(bot, symbol: str, stale_id: str, new_id) -> None:
         )
 
 
+def _reconcile_orphan_stop_after_close(
+    bot, symbol: str, order, client_order_id: str, what: str
+) -> None:
+    """Reconcile a protective stop left without an owner by a completed close.
+
+    The close cancels only the orders it knows; a stop whose identity was never
+    recorded (in flight during the close, or found in the book for a pending
+    repair) survives as a live reduce-only order with no owner. Never cancel
+    arbitrary stops and never retry placement: read the exchange exposure
+    first, then identify the EXACT order by the clientOrderId this bot sent
+    and cancel only that order; anything ambiguous HALTs and records the
+    identity for manual reconciliation (R3-orphan-inflight-stop).
+    """
+    order_id = str((order or {}).get("id") or "")
+    coid = str(client_order_id or "")
+    details = {"symbol": symbol, "order_id": order_id, "client_order_id": coid}
+    if not order_id and not coid:
+        # Nothing attributable was accepted: a reduce-only remnant cannot add
+        # exposure, and the next sync's orphan purge inspects the book.
+        bot.log(
+            f"↩️ {symbol}: {what} no dejó identidad verificable; nada que reconciliar."
+        )
+        return
+    try:
+        flat = _exchange_position_is_flat(bot, symbol)
+    except Exception as error:
+        details["error"] = str(error)[:180]
+        _halt_wallet_sync(bot, "ORPHAN_INFLIGHT_STOP_EXPOSURE_UNKNOWN", details)
+        return
+    if not flat:
+        # The local row is gone but the exchange still reports exposure: the
+        # orphan may or may not belong to it. Fail closed instead of cancelling
+        # protection blindly.
+        _halt_wallet_sync(bot, "ORPHAN_INFLIGHT_STOP_EXPOSURE_STILL_OPEN", details)
+        return
+    fetch_by_coid = getattr(bot.execution, "fetch_order_by_client_id", None)
+    if not coid or not callable(fetch_by_coid):
+        _halt_wallet_sync(bot, "ORPHAN_INFLIGHT_STOP_IDENTITY_UNVERIFIED", details)
+        return
+    try:
+        fetched = fetch_by_coid(symbol, coid)
+    except Exception as error:
+        details["error"] = str(error)[:180]
+        _halt_wallet_sync(bot, "ORPHAN_INFLIGHT_STOP_LOOKUP_FAILED", details)
+        return
+    if not isinstance(fetched, dict) or not fetched:
+        bot.log(
+            f"↩️ {symbol}: el exchange no retuvo ninguna orden de {what} "
+            f"(clientOrderId {coid}); sin huérfano que reconciliar."
+        )
+        return
+    fetched_id = str(fetched.get("id") or "")
+    status = str(fetched.get("status") or "").lower()
+    if (
+        _order_client_id(fetched) != coid
+        or (order_id and fetched_id != order_id)
+        or status in {"canceled", "cancelled", "expired", "filled", "closed"}
+    ):
+        details["fetched_id"] = fetched_id
+        details["fetched_status"] = status
+        _halt_wallet_sync(bot, "ORPHAN_INFLIGHT_STOP_IDENTITY_UNVERIFIED", details)
+        return
+    cancel = getattr(bot.execution, "cancel_order", None)
+    if not callable(cancel):
+        _halt_wallet_sync(bot, "ORPHAN_INFLIGHT_STOP_IDENTITY_UNVERIFIED", details)
+        return
+    try:
+        cancel(symbol, fetched_id)
+    except Exception as error:
+        details["error"] = str(error)[:180]
+        _halt_wallet_sync(bot, "ORPHAN_INFLIGHT_STOP_CANCEL_FAILED", details)
+        return
+    append_execution_event(
+        bot,
+        "ORPHAN_INFLIGHT_STOP_CANCELLED",
+        dict(details, status=status),
+    )
+    bot.log(
+        f"↩️ {symbol}: stop huérfano {fetched_id} cancelado tras el cierre "
+        f"({what}); identidad verificada por clientOrderId {coid}."
+    )
+
+
 def _save_post_place_sl_if_window_open(
     bot,
     trade_key: str,
@@ -336,10 +419,14 @@ def _persist_live_trade(
     """
     with bot.lock:
         if not _adoption_window_open(bot, trade_key, trade, require_open=require_open):
-            bot.log(
-                f"↩️ {symbol}: trade cerrado antes de guardar {what}; "
-                "no se re-escribe el registro."
-            )
+            # Name the observed skip cause (R2-001/R3-skip-log-conflates-causes):
+            # a deleted/replaced record is not the same as a status moved by a
+            # close, and conflating them hides which guard actually fired.
+            if bot.active_trades.get(trade_key) is not trade:
+                cause = "el registro ya no es el capturado (cerrado o reemplazado)"
+            else:
+                cause = f"el estado ya no es OPEN ({trade.get('status')})"
+            bot.log(f"↩️ {symbol}: no se guarda {what}: {cause}.")
             return False
         mutate()
         with bot.db_lock:
@@ -358,10 +445,13 @@ def _ensure_hard_sl_attached(
 ):
     """Attach or repair the HARD SL, re-validating optional caller boundaries.
 
-    ``fallback`` (adoption only) is ``{"stop": order}``: an independently verified
-    full-coverage stop already in the book. If the replacement is rejected or its
-    ACK is not valid, that stop is recorded as the protection (``fallback["retained"]``
-    becomes True) instead of reaching the emergency close; it is never cancelled.
+    ``fallback`` (adoption only) is a mutable outcome dict: ``{"stop": order}``
+    carries an independently verified full-coverage stop already in the book.
+    If the replacement is rejected or its ACK is not valid, that stop is
+    recorded as the protection (``fallback["retained"]`` becomes True) instead
+    of reaching the emergency close; it is never cancelled. On a validated
+    full-coverage outcome (placed ACK or verified existing stop) the dict gains
+    ``coverage_verified`` so the caller reports verified protection.
 
     ``guard(boundary) -> bool`` is supplied by the adoption path: it re-checks the
     adoption window before every network call and every write, so a trade closed
@@ -474,10 +564,34 @@ def _ensure_hard_sl_attached(
             "el SL existente",
             require_open=guard is not None,
         ):
+            # The close landed before the existing stop could be recorded: it
+            # stays in the book unowned (R1-001). Reconcile the exact identity.
+            # The clientOrderId must be one THIS bot sent: reading it from the
+            # exchange order would make the identity check self-referential and
+            # could cancel a manual stop the bot never placed. Own identity is
+            # provable only when the booked stop is the one this trade recorded,
+            # or when the repair reservation named it.
+            recorded_id = str(trade.get("sl_exchange_order_id") or "")
+            own_coid = (
+                str(trade.get("sl_client_order_id") or "")
+                if recorded_id and recorded_id == str(existing_sl.get("id") or "")
+                else ""
+            )
+            _reconcile_orphan_stop_after_close(
+                bot,
+                symbol,
+                existing_sl,
+                pending_coid or own_coid,
+                "el SL existente detectado tras el cierre",
+            )
             return False
         if stale_in_book:
             _cancel_stale_sl(bot, symbol, stale_id, existing_sl.get("id"))
         bot.log(f"🛡️ SL existente detectado para {symbol}: {existing_sl.get('id')}")
+        if fallback is not None:
+            # ``_find_existing_hard_sl_order`` verified full coverage (protective
+            # type, adequate trigger, whole position) before this branch.
+            fallback["coverage_verified"] = True
         return False
 
     sl_price = float(trade.get("sl") or 0.0)
@@ -515,10 +629,14 @@ def _ensure_hard_sl_attached(
     )
     if not _window("tras colocar el HARD SL"):
         # The trade closed while the order was in flight: never re-save the
-        # deleted row nor cancel/close anything else for it.
+        # deleted row nor cancel/close anything else for it. The exchange may
+        # still have accepted the stop, so reconcile the exact identity.
         bot.log(
             f"↩️ {symbol}: trade cerrado durante la colocación del HARD SL "
             f"({(sl_order or {}).get('id')}); no se re-escribe el registro."
+        )
+        _reconcile_orphan_stop_after_close(
+            bot, symbol, sl_order, sl_coid, "la colocación del HARD SL"
         )
         return False
     sl_ack_ok, sl_ack_reason = hard_sl_ack_looks_valid(
@@ -544,10 +662,19 @@ def _ensure_hard_sl_attached(
             sl_order.get("id"),
             require_open=guard is not None,
         ):
+            # The close landed between the post-place guard and the save: the
+            # accepted stop stays in the book unowned (R1-001, same orphan
+            # class). Reconcile the exact returned identity.
+            _reconcile_orphan_stop_after_close(
+                bot, symbol, sl_order, sl_coid, "la colocación del HARD SL"
+            )
             return False
         bot.log(f"🛡️ HARD SL recuperado para {symbol}: {sl_order.get('id')}")
         if stale_in_book:
             _cancel_stale_sl(bot, symbol, stale_id, sl_order.get("id"))
+        if fallback is not None:
+            # The validated ACK covers the full position: verified protection.
+            fallback["coverage_verified"] = True
     else:
         # A failed replacement leaves both stale identity fields untouched;
         # pending_coid remains separate for adoption or an idempotent resend.
@@ -558,7 +685,10 @@ def _ensure_hard_sl_attached(
         else:
             sl_error = str(getattr(bot.execution, "last_hard_sl_error", "") or "")
         if fallback is not None:
-            kept = fallback["stop"]
+            kept = fallback.get("stop")
+        else:
+            kept = None
+        if kept is not None:
 
             def _record_fallback():
                 trade["sl_exchange_order_id"] = kept.get("id")
@@ -568,6 +698,10 @@ def _ensure_hard_sl_attached(
                 kept_level = adoption_stop_trigger(kept)
                 if kept_level is not None:
                     trade["sl"] = kept_level
+                if fallback.get("over_budget"):
+                    # The kept stop is itself over budget: the saved record
+                    # carries the per-trade marker (R4-retained-halt-flag).
+                    trade["adoption_risk_budget_exceeded"] = True
                 trade["hard_sl_attach_fail_count"] = 0
                 trade["status"] = "OPEN"
 
@@ -872,10 +1006,14 @@ def _adopt_retained_hard_sl(
         trade["hard_sl_attach_fail_count"] = 0
         trade["status"] = "OPEN"
         retained_level = adoption_stop_trigger(retained)
-        if over_budget and retained_level is not None:
+        if retained_level is not None:
             # Record the real protection, not an unplaceable budget target.
             trade["sl"] = retained_level
-        elif not over_budget:
+        if over_budget:
+            # The final judgment is on the retained stop: the saved record
+            # carries the per-trade over-budget marker (R4-retained-halt-flag).
+            trade["adoption_risk_budget_exceeded"] = True
+        else:
             # The retained stop is the real protection and fits the budget.
             trade.pop("adoption_risk_budget_exceeded", None)
 
@@ -989,8 +1127,25 @@ def _adopt_trade_protection(
             retained, superseded = classification
             if superseded:
                 owned_stop_id = str(superseded[0].get("id") or "")
-                if owned_stop_id:
+            if owned_stop_id:
+                # Record the known weaker stop as the registered SL so the
+                # shared repair path replaces it create-validate-cancel. The
+                # mutation lives INSIDE the guarded persist: a trade closed or
+                # moved while the book was read is never mutated or placed for
+                # (R1-owned-stop-id-mutation-outside-guard).
+                def _record_owned_stop():
                     trade["sl_exchange_order_id"] = owned_stop_id
+
+                if not _persist_live_trade(
+                    bot,
+                    trade_key,
+                    symbol,
+                    trade,
+                    _record_owned_stop,
+                    "el stop previo conocido",
+                    require_open=True,
+                ):
+                    return
     adopted_side = str(trade.get("side") or "")
     adopted_entry = float(trade.get("entry") or 0.0)
     adopted_amount = float(trade.get("amount") or 0.0)
@@ -1007,6 +1162,7 @@ def _adopt_trade_protection(
         )
 
     over_budget = _judge(retained)
+    fallback: dict = {}
     if retained is not None:
         if not _adopt_retained_hard_sl(
             bot,
@@ -1025,7 +1181,11 @@ def _adopt_trade_protection(
             if plan is not None
             else None
         )
-        fallback = {"stop": verified} if verified is not None else None
+        # Always a dict: it doubles as the mutable protection-outcome context
+        # (``coverage_verified``, ``retained``, ``over_budget``) for the report.
+        fallback = {"stop": verified}
+        if verified is not None:
+            fallback["over_budget"] = _judge(verified)
         _ensure_hard_sl_attached(
             bot,
             symbol,
@@ -1049,10 +1209,19 @@ def _adopt_trade_protection(
     adopted = bot.active_trades.get(trade_key)
     if adopted is not trade:
         return
-    protection_verified = bool(
-        (adopted or {}).get("sl_exchange_order_id")
-        if isinstance(adopted, dict)
-        else False
+    # R3-false-protection-report: verified protection comes only from a
+    # successful full-coverage verification (readable trigger covering the
+    # whole position, or a placement whose full-size ACK was validated) with a
+    # plan to judge it. The mere presence of a stop id is NOT verification: a
+    # failed replacement leaves the recorded id pointing at a partial stop
+    # while the trade stays HARD_SL_UNPROTECTED.
+    protection_verified = plan is not None and (
+        fallback.get("coverage_verified")
+        or (
+            retained is not None
+            and most_protective_verified_stop([retained], adopted_side, adopted_amount)
+            is retained
+        )
     )
     halt_adoption_risk_budget(
         bot,

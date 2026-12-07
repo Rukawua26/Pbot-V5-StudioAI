@@ -651,9 +651,13 @@ class WalletAdoptionRiskBudgetTest(_StopPlannerScenarios, _BudgetTestBase):
             sync_wallet(bot)
 
         bot.execution.place_hard_sl.assert_called_once()
-        # Section C adoption + pending clientOrderId reservation; never the
-        # post-place save of a trade that was closed in the gap.
-        self.assertEqual([key for key, _state in saved], ["BTC/USDT", "BTC/USDT"])
+        # Section C adoption + the guarded owned-stop persist (T5c) + the
+        # pending clientOrderId reservation; never the post-place save of a
+        # trade that was closed in the gap.
+        self.assertEqual(
+            [key for key, _state in saved],
+            ["BTC/USDT", "BTC/USDT", "BTC/USDT"],
+        )
         self.assertNotIn(
             "sl-new", [state.get("sl_exchange_order_id") for _key, state in saved]
         )
@@ -666,8 +670,16 @@ class WalletAdoptionRiskBudgetTest(_StopPlannerScenarios, _BudgetTestBase):
                 "trade cerrado durante la colocación del HARD SL" in m for m in messages
             )
         )
-        self.assertFalse(bot.is_paused)
-        self.assertFalse(bot.halt_system_active)
+        # T5c (R3-orphan-inflight-stop): the accepted stop must not stay in the
+        # book unowned. This fixture's close does not flatten the exchange
+        # position, so reconciliation is ambiguous and fails closed: HALT +
+        # manual-reconciliation record, never a blind cancel.
+        self._assert_entry_blocked(bot)
+        reasons = [
+            call.args[2].get("reason")
+            for call in bot.brain.save_error_snapshot.call_args_list
+        ]
+        self.assertIn("ORPHAN_INFLIGHT_STOP_EXPOSURE_STILL_OPEN", reasons)
 
     def test_trade_no_longer_open_is_not_protected(self):
         self._pin()
@@ -735,6 +747,71 @@ class WalletAdoptionRiskBudgetTest(_StopPlannerScenarios, _BudgetTestBase):
         self.assertFalse(payloads[0]["protection_verified"])
         self.assertTrue(trade.get("adoption_risk_budget_exceeded"))
 
+    def test_over_budget_failed_replacement_reports_unverified_protection(self):
+        # R3-false-protection-report: a 100-unit position, a one-unit existing
+        # stop and a failed replacement leave the trade HARD_SL_UNPROTECTED; the
+        # mere presence of the weak stop id is NOT verified coverage.
+        self._pin()
+        bot, _calls = self._wallet_bot(
+            amount=100.0,
+            tick=0.1,
+            open_orders=[_stop_order("sl-weak", "BTC/USDT", "BUY", 1.0, 96.0)],
+            place=MagicMock(return_value=None),
+        )
+        bot.execution.last_hard_sl_error = "Connection reset while placing"
+
+        sync_wallet(bot)
+
+        trade = bot.active_trades["BTC/USDT"]
+        self.assertEqual(trade["status"], "HARD_SL_UNPROTECTED")
+        self.assertEqual(trade["sl_exchange_order_id"], "sl-weak")
+        self._assert_entry_blocked(bot)
+        payloads = _budget_events(self.wallet_events)
+        self.assertEqual(len(payloads), 1)
+        self.assertFalse(payloads[0]["protection_verified"])
+        self.assertIsNone(payloads[0]["retained_trigger"])
+        self.assertEqual(payloads[0]["nominal_risk_basis"], "planned_target")
+
+    def test_retained_within_budget_stop_records_real_trigger_as_sl(self):
+        # R4-retained-within-budget-sl-target-asymmetry: the wallet's
+        # classification-retained branch kept the planned budget target instead
+        # of the retained trigger; it must record the real trigger like the
+        # other two retention sites (bootstrap retain, wallet fallback).
+        self._pin()
+        bot, _calls = self._wallet_bot(
+            open_orders=[_stop_order("sl-ext", "BTC/USDT", "BUY", 10.0, 99.55)]
+        )
+
+        sync_wallet(bot)
+
+        trade = bot.active_trades["BTC/USDT"]
+        self.assertEqual(trade["sl_exchange_order_id"], "sl-ext")
+        self.assertEqual(trade["sl"], 99.55)
+        self.assertFalse(trade.get("adoption_risk_budget_exceeded"))
+        self.assertFalse(bot.halt_system_active)
+
+    def test_rejected_replacement_over_budget_on_kept_stop_marks_the_trade(self):
+        # R4-retained-halt-flag-not-propagated (wallet): the plan target fits
+        # the budget but the kept fallback stop does not; the saved record must
+        # carry the per-trade over-budget marker, not only the HALT event.
+        self._pin()
+        bot, _calls = self._wallet_bot(
+            open_orders=[_stop_order("sl-ext", "BTC/USDT", "BUY", 10.0, 96.0)],
+            place=MagicMock(return_value=None),
+        )
+        bot.execution.last_hard_sl_error = "-2021 Order would immediately trigger"
+
+        sync_wallet(bot)
+
+        trade = bot.active_trades["BTC/USDT"]
+        self.assertEqual(trade["sl_exchange_order_id"], "sl-ext")
+        self.assertEqual(trade["sl"], 96.0)
+        self.assertTrue(trade.get("adoption_risk_budget_exceeded"))
+        payloads = _budget_events(self.wallet_events)
+        self.assertEqual(len(payloads), 1)
+        self.assertTrue(payloads[0]["protection_verified"])
+        self.assertEqual(payloads[0]["retained_trigger"], 96.0)
+
     def test_paper_mode_adopts_nothing(self):
         self._pin()
         bot, calls = self._wallet_bot()
@@ -774,6 +851,53 @@ class WalletAdoptionRiskBudgetTest(_StopPlannerScenarios, _BudgetTestBase):
 
 class BootstrapAdoptionRiskBudgetTest(_StopPlannerScenarios, _BudgetTestBase):
     """core.reconciliation.reconcile_bootstrap_state adoption path (Caso 1)."""
+
+    def test_retained_stop_write_shares_one_ascending_lock_pair(self):
+        # R4-bootstrap-retain-two-phase-write: active_trades write and the DB
+        # save share ONE bot.lock acquisition with bot.db_lock nested inside
+        # (T5a discipline), so no reader can observe the in-memory record
+        # without its persisted row.
+        self._pin()
+        bot, _calls = self._bootstrap_bot(
+            open_orders=[_stop_order("sl-ext", "BTC/USDT", "BUY", 10.0, 99.55)]
+        )
+        held = []
+
+        def _probe(_key, _state):
+            held.append((bot.lock._is_owned(), bot.db_lock._is_owned()))
+            return True
+
+        bot.brain.save_active_trade_state = MagicMock(side_effect=_probe)
+
+        reconcile_bootstrap_state(bot)
+
+        self.assertEqual(held, [(True, True)])
+        self.assertEqual(
+            bot.active_trades["BTC/USDT"]["sl_exchange_order_id"], "sl-ext"
+        )
+
+    def test_bootstrap_placement_exception_fails_closed_even_with_fallback_stop(self):
+        # R4-ambiguous-placement-exception-degrades-open: an exception (unknown
+        # outcome, e.g. a network timeout whose stop may have been accepted) is
+        # NOT an explicit rejection; it must keep the fail-safe + integrity halt
+        # + ORPHAN_HARD_SL_ATTACH_EXCEPTION snapshot instead of degrading to a
+        # retained-fallback OPEN record.
+        self._pin()
+        bot, _calls = self._bootstrap_bot(
+            open_orders=[_stop_order("sl-ext", "BTC/USDT", "BUY", 10.0, 96.0)],
+            place=MagicMock(side_effect=RuntimeError("network timeout")),
+        )
+
+        reconcile_bootstrap_state(bot)
+
+        trade = bot.active_trades["BTC/USDT"]
+        self.assertEqual(trade["status"], "ADOPTED_UNPROTECTED")
+        self.assertIsNone(trade.get("sl_exchange_order_id"))
+        self._assert_entry_blocked(bot)
+        reasons = [
+            call.args[1] for call in bot.brain.save_error_snapshot.call_args_list
+        ]
+        self.assertIn("ORPHAN_HARD_SL_ATTACH_EXCEPTION", reasons)
 
     def test_rejected_replacement_within_budget_records_real_trigger_as_sl(self):
         # A weaker stop that is still within budget is kept when the tighter
@@ -1039,6 +1163,24 @@ class BootstrapAdoptionRiskBudgetTest(_StopPlannerScenarios, _BudgetTestBase):
         self.assertEqual(trade["sl"], 96.0)
         self._assert_entry_blocked(bot)
         self.assertEqual(len(_budget_events(self.bootstrap_events)), 1)
+
+    def test_kept_stop_over_budget_marks_the_trade(self):
+        # R4-retained-halt-flag-not-propagated (bootstrap): same rule, the
+        # classification/fallback retention site judged over budget on its own
+        # trigger must persist the per-trade over-budget marker.
+        self._pin()
+        bot, _calls = self._bootstrap_bot(
+            open_orders=[_stop_order("sl-ext", "BTC/USDT", "BUY", 10.0, 96.0)],
+            place=MagicMock(return_value=None),
+        )
+
+        reconcile_bootstrap_state(bot)
+
+        trade = bot.active_trades["BTC/USDT"]
+        self.assertEqual(trade["sl_exchange_order_id"], "sl-ext")
+        self.assertEqual(trade["status"], "OPEN")
+        self.assertTrue(trade.get("adoption_risk_budget_exceeded"))
+        self._assert_entry_blocked(bot)
 
     def test_paper_mode_adopts_nothing(self):
         self._pin()
