@@ -42,6 +42,7 @@
 - No cargues skills por defecto; sigue `.opencode/context/skill-policy.md`.
 - Usa las skills curadas de `.opencode/skills`: `runtime-ops-and-trading-safety`, `security-and-hardening`, `repo-validation`, `python-testing`, `opencode-customization` según el disparador.
 - No uses el directorio raíz `skills/` como fuente de skills OpenCode; contiene material más amplio y aumenta contexto.
+- Skill propia del repo en `.agents/skills/`: carga `gentle-review-pitfalls` antes de conducir revision nativa (`gentle_review`) o cuando una revision falla o se cuelga. Documenta las once trampas observadas del protocolo (alcance por commit, `baseRef`, `escalate` vs `lenses`, `requestContextPath`, worktrees, topes del relay) para no redescubrirlas.
 
 ## Comandos
 
