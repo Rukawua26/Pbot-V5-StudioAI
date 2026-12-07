@@ -59,6 +59,13 @@ def _parse_observed_timestamp(value):
 # una escritura cada 15 min por trade abierto en lugar de una por tick (720/h).
 OBSERVATION_PERSIST_MINUTES = 15.0
 
+# T8/R4-silent-baseline-persist-degradation: aviso de escritura fallida como mucho
+# una vez por trade y ventana, para que una DB caida no escriba una linea por tick.
+OBSERVATION_PERSIST_WARN_MINUTES = 15.0
+
+# trade_key -> instante monotono del ultimo aviso de persistencia fallida.
+_OBSERVATION_PERSIST_FAILED_AT: dict[str, float] = {}
+
 # Estados en los que el guardian no opera el trade: se observa (estampa) pero no
 # se persiste, para no resucitar una fila que el cierre esta borrando.
 _CLOSING_TRADE_STATES = frozenset(
@@ -92,21 +99,63 @@ def _observation_persist_due(trade: dict, now_dt) -> bool:
     return elapsed_minutes >= OBSERVATION_PERSIST_MINUTES
 
 
-def _persist_throttled_observation(bot, trade_key: str, trade: dict) -> None:
-    """Persiste el sello con el mismo patron defensivo que el resto del loop.
+def _warn_observation_persist_failure(bot, trade_key: str, error) -> None:
+    """Aviso visible y acotado de una escritura de estado fallida (T8).
 
-    Solo para el sello periodico: un trade en cierre no se persiste (resucitaria
-    una fila que el cierre esta borrando) y un bot sin escritura de estado no puede
-    tumbar el reloj de observacion.
+    El fallo no puede ser silencioso: sin aviso, el baseline persistido se queda
+    viejo mientras el proceso sigue vivo y el hueco real solo aparece en el cierre.
+    """
+    last_warn = _OBSERVATION_PERSIST_FAILED_AT.get(trade_key)
+    now_mono = monotonic_now()
+    if last_warn is not None:
+        warn_window_s = OBSERVATION_PERSIST_WARN_MINUTES * 60.0
+        if (now_mono - last_warn) < warn_window_s:
+            return
+    _OBSERVATION_PERSIST_FAILED_AT[trade_key] = now_mono
+    append_runtime_metric(
+        "guardian_observation_persist_failed",
+        {"trade_key": trade_key, "error": str(error)},
+    )
+    log = getattr(bot, "log", None)
+    if callable(log):
+        log(
+            f"⚠️ OBSERVATION_PERSIST_FAILED {trade_key}: {error} | "
+            "baseline de observacion no persistido"
+        )
+
+
+def _persist_observation(bot, trade_key: str, trade: dict, now_dt) -> bool:
+    """Persiste el estado y solo entonces sella el marcador de throttle (T8).
+
+    `last_guardian_check_persisted_at` es el throttle del baseline persistido: si
+    se estampa antes de escribir (o aunque la escritura falle), con la DB caida el
+    baseline se congela mientras el marcador avanza, y un crash duro vuelve a
+    contar todo el tramo no persistido como tiempo no observado. Por eso el sello
+    va despues de una escritura confirmada, y el fallo se avisa con metrica.
+
+    Un trade en cierre no se persiste (resucitaria una fila que el cierre esta
+    borrando) y un bot sin escritura de estado o sin `db_lock` no puede tumbar el
+    reloj de observacion. Devuelve True solo cuando la escritura se confirmo.
     """
     if _trade_is_closing(trade):
-        return
+        return False
     save_state = getattr(getattr(bot, "brain", None), "save_active_trade_state", None)
     if not callable(save_state):
-        return
-    db_lock = getattr(bot, "db_lock", None)
-    with db_lock or nullcontext():
-        save_state(trade_key, trade)
+        return False
+    try:
+        with getattr(bot, "db_lock", None) or nullcontext():
+            result = save_state(trade_key, trade)
+    except Exception as error:  # degradar, nunca tumbar el reloj de observacion
+        _warn_observation_persist_failure(bot, trade_key, error)
+        return False
+    if result is False:
+        _warn_observation_persist_failure(
+            bot, trade_key, "save_active_trade_state devolvio False"
+        )
+        return False
+    trade["last_guardian_check_persisted_at"] = now_dt.isoformat()
+    _OBSERVATION_PERSIST_FAILED_AT.pop(trade_key, None)
+    return True
 
 
 def _observe_trade_clock(bot, symbol: str, trade: dict, now_dt=None) -> bool:
@@ -126,15 +175,16 @@ def _observe_trade_clock(bot, symbol: str, trade: dict, now_dt=None) -> bool:
     if baseline is None:
         baseline = _parse_observed_timestamp(trade.get("open_time"))
 
+    # S6/T7: el umbral se sanea en el punto de comparacion para que un valor no
+    # positivo o no numerico no convierta cada tick normal en un hueco. Se calcula
+    # siempre (no solo cuando hay baseline) para que el log del hueco no pueda
+    # publicar un valor de arranque que el codigo nunca aplico (T8/R2-001+R3-001).
+    gap_threshold = exit_recovery_gap_threshold_minutes(
+        Config.EXIT_RECOVERY_GAP_MINUTES
+    )
     gap_minutes = 0.0
-    gap_threshold = 0.0
     if baseline is not None:
         elapsed_minutes = (now_dt - baseline).total_seconds() / 60.0
-        # S6/T7: el umbral se sanea en el punto de comparacion para que un valor
-        # no positivo o no numerico no convierta cada tick normal en un hueco.
-        gap_threshold = exit_recovery_gap_threshold_minutes(
-            Config.EXIT_RECOVERY_GAP_MINUTES
-        )
         if elapsed_minutes > gap_threshold:
             gap_minutes = elapsed_minutes
 
@@ -145,20 +195,18 @@ def _observe_trade_clock(bot, symbol: str, trade: dict, now_dt=None) -> bool:
         trade["recovery_gap_minutes"] = gap_minutes
         trade["recovery_gap_at"] = now_dt.isoformat()
         trade["recovery_gap_count"] = int(trade.get("recovery_gap_count") or 0) + 1
-        trade["last_guardian_check_persisted_at"] = now_dt.isoformat()
         bot.log(
             f"⏱️ RECOVERY_GAP {symbol}: {gap_minutes:.1f}m sin observacion | "
             f"offset_acumulado={trade['clock_offset_minutes']:.1f}m | "
             f"umbral={gap_threshold:.1f}m"
         )
-        if not _trade_is_closing(trade):
-            with bot.db_lock:
-                bot.brain.save_active_trade_state(trade_key, trade)
+        # T8/R4-closing-gap-marker-stamp-without-save: el sello del throttle va
+        # con la escritura; en un trade en cierre no hay escritura ni sello.
+        _persist_observation(bot, trade_key, trade, now_dt)
         return True
 
     if baseline is not None and _observation_persist_due(trade, now_dt):
-        trade["last_guardian_check_persisted_at"] = now_dt.isoformat()
-        _persist_throttled_observation(bot, trade_key, trade)
+        _persist_observation(bot, trade_key, trade, now_dt)
     return False
 
 

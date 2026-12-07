@@ -442,5 +442,156 @@ class RecoveryGapThresholdSanitizationTest(unittest.TestCase):
         self.assertGreater(float(ManagerConfig.EXIT_RECOVERY_GAP_MINUTES), 0.0)
 
 
+class RecoveryGapLogThresholdTest(unittest.TestCase):
+    """T8/R2-001+R3-001: el log del hueco publica el umbral que se aplico.
+
+    La linea `RECOVERY_GAP` imprime `umbral={gap_threshold:.1f}m`. Si el campo se
+    queda en su valor de arranque (0.0), el operador lee un umbral que el codigo
+    nunca uso: no puede distinguir una config sana de una que desarma el reloj.
+    """
+
+    def test_gap_log_reports_the_configured_threshold(self):
+        trade = _trade(last_guardian_check=(NOW - timedelta(minutes=20)).isoformat())
+        bot = _bot()
+        with patch.object(Config, "EXIT_RECOVERY_GAP_MINUTES", 6.5, create=True):
+            self.assertTrue(_observe_trade_clock(bot, "BTCUSDT", trade, NOW))
+        logged = " ".join(str(call.args[0]) for call in bot.log.call_args_list)
+        self.assertIn("RECOVERY_GAP", logged)
+        self.assertIn("umbral=6.5m", logged)
+        self.assertNotIn("umbral=0.0m", logged)
+
+    def test_gap_log_reports_the_sanitized_threshold(self):
+        # Un valor por debajo del suelo no puede publicarse como si se aplicara.
+        trade = _trade(last_guardian_check=(NOW - timedelta(minutes=60)).isoformat())
+        bot = _bot()
+        with (
+            patch.object(trade_helpers, "_RECOVERY_GAP_WARNED", set(), create=True),
+            patch.object(Config, "EXIT_RECOVERY_GAP_MINUTES", 2.0, create=True),
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertTrue(_observe_trade_clock(bot, "BTCUSDT", trade, NOW))
+        applied = trade_helpers.EXIT_RECOVERY_GAP_MIN_MINUTES
+        logged = " ".join(str(call.args[0]) for call in bot.log.call_args_list)
+        self.assertIn(f"umbral={applied:.1f}m", logged)
+        self.assertNotIn("umbral=2.0m", logged)
+
+
+class ObservationPersistWithoutDbLockTest(unittest.TestCase):
+    """T8/R4-nullcontext-fallback-unverified: un bot sin `db_lock` no puede reventar.
+
+    El guardian escribe el baseline de observacion desde su loop. Si el bot no
+    expone `db_lock` (o lo expone falsy), la escritura tiene que degradar a
+    `nullcontext`, no tumbar el reloj con un `NameError`/`AttributeError`.
+    """
+
+    @staticmethod
+    def _lockless_bot(save_state):
+        return SimpleNamespace(
+            log=MagicMock(),
+            brain=SimpleNamespace(save_active_trade_state=save_state),
+        )
+
+    def test_gap_persist_survives_a_bot_without_db_lock(self):
+        trade = _trade(last_guardian_check=(NOW - timedelta(hours=2)).isoformat())
+        save_state = MagicMock(return_value=True)
+        bot = self._lockless_bot(save_state)
+        self.assertTrue(_observe_trade_clock(bot, "BTCUSDT", trade, NOW))
+        save_state.assert_called_once_with("BTCUSDT", trade)
+        self.assertEqual(trade["last_guardian_check_persisted_at"], NOW.isoformat())
+
+    def test_throttled_persist_survives_a_falsy_db_lock(self):
+        trade = _trade(last_guardian_check=(NOW - timedelta(minutes=2)).isoformat())
+        save_state = MagicMock(return_value=True)
+        bot = self._lockless_bot(save_state)
+        bot.db_lock = None
+        self.assertFalse(_observe_trade_clock(bot, "BTCUSDT", trade, NOW))
+        save_state.assert_called_once_with("BTCUSDT", trade)
+        self.assertEqual(trade["last_guardian_check_persisted_at"], NOW.isoformat())
+
+
+class ObservationPersistFailureTest(unittest.TestCase):
+    """T8/R4-silent-baseline-persist-degradation: sin escritura no hay marcador.
+
+    `last_guardian_check_persisted_at` es el throttle del baseline. Si se estampa
+    antes de escribir, con la DB caida el baseline persistido se congela mientras
+    el marcador avanza: tras un crash duro el tramo no persistido se contabiliza
+    entero como tiempo no observado, que es justo lo que T8 evita. El fallo tiene
+    que ser visible (aviso + metrica) y acotado (uno por trade y ventana).
+    """
+
+    def _due_trade(self):
+        return _trade(last_guardian_check=(NOW - timedelta(minutes=2)).isoformat())
+
+    def setUp(self):
+        # El aviso esta limitado por trade y ventana; cada test arranca sin memoria.
+        self.enterContext(
+            patch("core.bot_guardian._OBSERVATION_PERSIST_FAILED_AT", {}, create=True)
+        )
+
+    def test_failed_write_does_not_stamp_the_marker(self):
+        trade = self._due_trade()
+        bot = _bot()
+        bot.brain.save_active_trade_state = MagicMock(return_value=False)
+        with patch("core.bot_guardian.append_runtime_metric") as metric:
+            self.assertFalse(_observe_trade_clock(bot, "BTCUSDT", trade, NOW))
+        self.assertNotIn("last_guardian_check_persisted_at", trade)
+        metric.assert_called_once()
+        self.assertEqual(
+            metric.call_args.args[0], "guardian_observation_persist_failed"
+        )
+        logged = " ".join(str(call.args[0]) for call in bot.log.call_args_list)
+        self.assertIn("OBSERVATION_PERSIST_FAILED", logged)
+
+    def test_raising_write_degrades_visibly_and_only_once(self):
+        trade = self._due_trade()
+        bot = _bot()
+        bot.brain.save_active_trade_state = MagicMock(
+            side_effect=RuntimeError("database is locked")
+        )
+        with patch("core.bot_guardian.append_runtime_metric") as metric:
+            for _ in range(3):
+                self.assertFalse(_observe_trade_clock(bot, "BTCUSDT", trade, NOW))
+        self.assertNotIn("last_guardian_check_persisted_at", trade)
+        self.assertEqual(bot.brain.save_active_trade_state.call_count, 3)
+        warnings = [
+            call
+            for call in bot.log.call_args_list
+            if "OBSERVATION_PERSIST_FAILED" in str(call.args[0])
+        ]
+        self.assertEqual(len(warnings), 1)
+        metric.assert_called_once()
+
+    def test_successful_write_stamps_the_marker(self):
+        # PRESERVE: con la escritura OK el throttle sigue avanzando.
+        trade = self._due_trade()
+        bot = _bot()
+        self.assertFalse(_observe_trade_clock(bot, "BTCUSDT", trade, NOW))
+        bot.brain.save_active_trade_state.assert_called_once_with("BTCUSDT", trade)
+        self.assertEqual(trade["last_guardian_check_persisted_at"], NOW.isoformat())
+        logged = " ".join(str(call.args[0]) for call in bot.log.call_args_list)
+        self.assertNotIn("OBSERVATION_PERSIST_FAILED", logged)
+
+
+class ClosingTradeGapStampTest(unittest.TestCase):
+    """T8/R4-closing-gap-marker-stamp-without-save: el sello va con la escritura.
+
+    En un trade en cierre el guardian no persiste (resucitaria una fila que el
+    cierre esta borrando). Estampar el marcador en esa rama sin escribir deja el
+    throttle avanzado sobre un baseline que nadie guardo.
+    """
+
+    def test_closing_trade_gap_records_the_gap_without_stamping(self):
+        trade = _trade(
+            last_guardian_check=(NOW - timedelta(hours=2)).isoformat(),
+            status="EXIT_SENT",
+        )
+        bot = _bot()
+        self.assertTrue(_observe_trade_clock(bot, "BTCUSDT", trade, NOW))
+        self.assertAlmostEqual(trade["recovery_gap_minutes"], 120.0, places=6)
+        self.assertAlmostEqual(trade["clock_offset_minutes"], 120.0, places=6)
+        bot.brain.save_active_trade_state.assert_not_called()
+        self.assertNotIn("last_guardian_check_persisted_at", trade)
+
+
 if __name__ == "__main__":
     unittest.main()

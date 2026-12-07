@@ -217,6 +217,18 @@ por tiempo.
 - Un valor de configuracion sustituido en silencio es un incidente invisible: la sustitucion y
 el suelo emiten un aviso unico (`print` + metrica `config_sanitized`), ni uno por tick ni
 ninguno.
+- Un marcador de throttle pertenece a la escritura que lo justifica: estamparlo antes de
+escribir (o aunque la escritura falle) congela el baseline persistido mientras el sello
+avanza, y el crash duro sobre-cuenta justo el tramo que el throttle existia para acotar. Se
+estampa solo tras escritura confirmada, y el fallo emite aviso + metrica acotados
+(`OBSERVATION_PERSIST_FAILED`, `guardian_observation_persist_failed`).
+- Ninguna escritura de estado del loop puede tumbar el reloj de observacion: `db_lock`
+ausente se degrada a `nullcontext` y una excepcion del `save` se reporta, nunca se propaga.
+- Una referencia de tiempo ausente, vacia o no parseable se resuelve siempre del lado seguro
+(conservar la etiqueta de recuperacion, o `open_time` como baseline), nunca con el reloj de
+pared: el reloj de pared mide justo el suceso que la etiqueta describe.
+- Un valor que aparece en un log tiene que ser el aplicado: calcularlo antes de la comparacion
+en vez de arrancar en un centinela que nadie reasigna.
 
 Validacion: test-first. T1-T4 por writer; T6/T7 (Time Limit y guarda de umbral) despues de
 que la verificacion independiente detectara que el sintoma persistia por la via del Time
@@ -230,6 +242,16 @@ umbral, persistencia con throttle, guarda de omision sin hueco fantasma, aviso d
 `datetime` aceptado en el parseo del cierre (ya lo era; queda fijado con test) y verificacion
 de que los helpers de procedencia del stop los consume `core/state_snapshot.py`. Detalle por
 hallazgo en L9 del documento ODD.
+
+Cierre de advisories (revision de `5aa19d2`): el sello del throttle
+(`last_guardian_check_persisted_at`) se estampa solo tras escritura confirmada y un fallo
+emite aviso + metrica acotados; un trade en cierre registra el hueco sin estampar; las dos
+escrituras de observacion degradan a `nullcontext` cuando el bot no expone `db_lock`;
+`exit_recovery_gap_is_current` conserva la etiqueta cuando `last_guardian_check` falta, esta
+vacio o no se puede parsear (nunca cae al reloj de pared); y el log del hueco calcula el
+umbral antes de la comparacion en vez de arrancar en 0.0. Dos hallazgos de esa revision
+(umbral 0.0 en el log y `nullcontext` sin importar) no reproducen en el arbol entregado:
+quedan fijados con test. Detalle por hallazgo en L10 del documento ODD.
 
 ### 2026-11-20 - REAL: un stop solo cuenta como Hard SL si su trigger cubre el SL
 

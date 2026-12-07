@@ -232,6 +232,29 @@ class CloseTradeRecoveryGapTest(unittest.TestCase):
         self.assertEqual(logged["exit_reason"], "RECOVERY_GAP")
         self.assertEqual(logged["is_dirty"], 1)
 
+    def test_gap_label_survives_missing_or_corrupt_last_guardian_check(self):
+        # T8/R2-002+R3-003: sin sello de observacion interpretable el helper caia al
+        # reloj de pared. Asi el apagado del proceso caducaba la etiqueta y un cierre
+        # dentro de la ventana del hueco se quedaba como HARD_SL limpio, al contrario
+        # de lo que promete el docstring (fallar del lado de marcar es seguro).
+        gap_at = (NOW - timedelta(minutes=45)).isoformat()
+        for reference in (None, "", "not-a-timestamp"):
+            with self.subTest(reference=reference):
+                trade = _trade(
+                    {
+                        "open_time": (NOW - timedelta(hours=10)).isoformat(),
+                        "clock_offset_minutes": 45.0,
+                        "recovery_gap_minutes": 45.0,
+                        "recovery_gap_at": gap_at,
+                        "recovery_gap_count": 1,
+                    }
+                )
+                if reference is not None:
+                    trade["last_guardian_check"] = reference
+                logged = self._run_close(trade, "Hard SL (3%)", paper_mode=False)
+                self.assertEqual(logged["is_dirty"], 1)
+                self.assertEqual(logged["exit_reason"], "RECOVERY_GAP")
+
     def test_in_memory_datetimes_are_accepted_by_close_time_parsing(self):
         # T8/R3-datetime-passthrough-parse: el parseo del cierre acepta datetime en
         # memoria. Si degradara a None, el trade pareceria no observado (stale) y

@@ -146,6 +146,42 @@ el decaimiento cuente solo el tiempo realmente monitoreado y registra el hueco.
   Tests: 7 nuevos — 5 con RED reproducido (items 1,2,3,4,5) y 2 pines donde el defecto
   no existia (items 6 y 7). 58 tests enfocados OK en los cinco modulos del cambio; 50 en
   `tests.test_trade_exit`, `tests.test_exit_engine_v1` y `tests.test_bot_guardian_hard_sl`.
-  Excepcion: `tests/test_guardian_time_limit_parity_verifier.py:251` lista 0.5 y 1 min como
-  umbrales validos, que es justo la premisa que el suelo refuta; queda fuera de las
-  superficies de edicion autorizadas y necesita que el padre lo ajuste.
+  `tests/test_guardian_time_limit_parity_verifier.py` quedo ajustado al suelo en el mismo
+  cambio: `test_thresholds_below_the_floor_are_raised` espera `EXIT_RECOVERY_GAP_MIN_MINUTES`
+  para 0.5/1/4.9 y `VALID` empieza en 5, asi que el arbol entregado ya no afirma que 0.5 y
+  1 min sean umbrales validos (corregido en L10; la nota anterior pedia un ajuste que ya
+  estaba hecho).
+- L10: Cierre de los 9 advisories de la revision de `5aa19d2` (6 hallazgos). Cinco son
+  defectos reales del arbol entregado (hallazgos 3, 4, 5 y 6 de esta lista, mas el `bot.db_lock`
+  sin fallback que arrastraba el hallazgo 2). Dos afirmaciones de la revision no reproducen:
+  el log nunca imprimio `umbral=0.0` y `nullcontext` ya estaba importado. Se corrigen el codigo
+  muerto y la nota de L9, y cada afirmacion queda fijada con test:
+  1. `R2-001`+`R3-001`: el log `RECOVERY_GAP` ya imprimia el umbral aplicado, porque la
+     asignacion saneada vivia dentro de `if baseline is not None` y el log solo se emite con
+     hueco detectado. Se elimina el arranque muerto `gap_threshold = 0.0` calculandolo
+     siempre antes de la comparacion, y se fija con test el texto del log con umbral
+     configurado (6.5 min) y con umbral saneado al suelo.
+  2. `R4-nullcontext-fallback-unverified`: `nullcontext` ya estaba importado; el defecto real
+     de esa rama era otro — el bloque del hueco usaba `with bot.db_lock` sin fallback, asi
+     que un bot sin `db_lock` reventaba. Ambas escrituras pasan a un unico
+     `_persist_observation` con `getattr(bot, "db_lock", None) or nullcontext()`. Test con
+     bot sin `db_lock` (RED: `AttributeError`) y con `db_lock=None`.
+  3. `R4-silent-baseline-persist-degradation`: el marcador se estampaba antes de escribir y
+     la escritura no se inspeccionaba. Ahora se estampa solo tras escritura confirmada
+     (`True` o retorno void; `False` y excepcion son fallo), con aviso+metrica acotados
+     (`OBSERVATION_PERSIST_FAILED` / `guardian_observation_persist_failed`, uno por trade y
+     15 min) para no inundar el log con la DB caida. Tests de fallo por retorno `False`, por
+     excepcion repetida (un solo aviso) y de camino feliz (PRESERVE).
+  4. `R4-closing-gap-marker-stamp-without-save`: en la rama del hueco el sello se estampaba
+     antes de la guarda de cierre. El sello va con la escritura; un trade en cierre registra
+     el hueco en memoria y no estampa. Test con `status=EXIT_SENT` (RED: marcador presente).
+  5. `R2-002`+`R3-003`: `exit_recovery_gap_is_current` caia a `utc_now()` sin sello de
+     observacion, asi que el propio apagado caducaba la etiqueta. Ahora un
+     `last_guardian_check` ausente/vacio/no parseable conserva la etiqueta, igual que el
+     `recovery_gap_at` corrupto, y el docstring lo dice. Test por `close_trade` con sello
+     ausente, vacio y corrupto (RED: `is_dirty=0`).
+  6. `R1-stale-odd-exception-note`+`R3-002`: nota de L9 corregida (el verificador de paridad
+     ya lista 0.5/1/4.9 como casos elevados al suelo).
+  Tests: 8 nuevos en `tests/test_guardian_recovery_gap_clock.py` (5 con RED) y 1 en
+  `tests/test_trade_exit_recovery_gap.py` (RED con 3 subtests). Ningun test existente se
+  debilito ni cambio de semantica.

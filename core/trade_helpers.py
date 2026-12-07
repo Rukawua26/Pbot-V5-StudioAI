@@ -12,7 +12,7 @@ from core.execution_telemetry import append_execution_event
 from core.risk_policy import evaluate_entry_risk_decision, record_risk_decision
 from core.runtime_metrics import append_runtime_metric
 from core.symbol_utils import normalize_position_symbol
-from core.time_utils import parse_datetime_utc, utc_now
+from core.time_utils import parse_datetime_utc
 from core.trade_state import open_trade_statuses
 from tools.learning import shadow_logger
 from tools.notifier import send_telegram_msg
@@ -481,9 +481,12 @@ def exit_recovery_gap_is_current(
     observacion no existe ningun otro hueco: la diferencia entre ambos sellos es
     exactamente el tiempo observado posterior al hueco.
 
-    Sin sello interpretable (`recovery_gap_at` corrupto o de una version previa) se
-    conserva la etiqueta: fallar del lado de marcar el contexto de recuperacion es
-    seguro, y el heuristico legacy de staleness sigue cubriendo el resto.
+    Sin sello de observacion interpretable (`last_guardian_check` ausente, vacio o
+    corrupto, `recovery_gap_at` corrupto o de una version previa) se conserva la
+    etiqueta: fallar del lado de marcar el contexto de recuperacion es seguro, y el
+    heuristico legacy de staleness sigue cubriendo el resto. La referencia nunca
+    cae al reloj de pared, porque entonces el apagado del proceso -justo el suceso
+    que la etiqueta describe- caducaria la etiqueta.
     """
     if exit_recovery_gap_minutes(trade) <= 0.0:
         return False
@@ -496,12 +499,11 @@ def exit_recovery_gap_is_current(
         return True
     reference_raw = trade.get("last_guardian_check")
     if reference_raw is None or reference_raw == "":
-        reference_dt = utc_now()
-    else:
-        try:
-            reference_dt = parse_datetime_utc(reference_raw)
-        except (TypeError, ValueError):
-            reference_dt = utc_now()
+        return True
+    try:
+        reference_dt = parse_datetime_utc(reference_raw)
+    except (TypeError, ValueError):
+        return True
     observed_since_gap = (reference_dt - gap_dt).total_seconds() / 60.0
     if observed_since_gap < 0.0:
         observed_since_gap = 0.0
