@@ -44,6 +44,11 @@ Keep each behavior in its own tested and independently verified work-unit commit
   closed. Preserve PAPER/SHADOW behavior (including their min-notional sizing) with explicit
   regressions. S5/S6 apply unchanged.
 
+- S9: User selected "Corregir T2 fuera de esta revisión (recomendado)" (L26): fix the seven
+  corroborated native-review findings on T2 in small, separately reviewed commits, outside the
+  open native lineage. S2/S3/S5/S6 apply unchanged. The open lineage is not approved by this
+  work and publishing stays blocked until it is resolved.
+
 ## Tasks
 - T0: S1-S6, route parent + two read-only judges, commit: pending - DONE: both assessments
   reviewed, user fallback policy resolved in L2; narrow implementation boundaries recorded in L6.
@@ -116,7 +121,34 @@ Keep each behavior in its own tested and independently verified work-unit commit
   Fail closed on unsupported isolation; documented installed-public-software trust boundary.
   Risk: item 2 (filesystem/network containment), item 5 (test execution environment).
 
+- T5: S2/S3/S5/S6/S9, route bounded worker per unit (sequential: T5a and T5c share
+  `core/bot_wallet_sync.py`) + independent verifier + native review per commit, commit: pending -
+  OPEN. Close the seven corroborated findings of native review `review-1fe29cf2ee213de2` on
+  `70b1591` (L26), each with RED first:
+  - T5a: retained-stop and repair-reservation writes are atomic with the live-record check
+    (`R1-retained-stop-save-race`, `R3-retained-save-race`): identity/OPEN check, mutation and save
+    inside one `bot.lock` with `bot.db_lock` nested, status checked before overwrite, no network
+    inside either lock.
+  - T5b: the budget planner never yields a nonpositive, crossed or off-grid target, and does not
+    HALT a position whose actual retained stop is within budget (`R3-negative-wallet-stop`,
+    `R3-crossed-budget-stop`, `R3-false-over-budget-halt`). A crossed budget target keeps verified
+    protection + HALT (S3); never moves a stop outward and calls it compliant.
+  - T5c: `protection_verified` comes from a successful full-coverage verification, not from the
+    presence of a stop id (`R3-false-protection-report`); a stop the exchange accepted after the
+    adoption window closed is reconciled by its exact returned identity, else HALT for manual
+    resolution - never cancel arbitrary stops, never retry placement (`R3-orphan-inflight-stop`).
+  Risk: item 2 (REAL protection guards), item 4 (adoption/close races).
+
 ## Log
+- L26: Native review `review-1fe29cf2ee213de2` of T2 commit `70b1591` (base `82b9806`, worktree
+  `/tmp/pbot-review-t2`) returned correction_required with seven corroborated blocking findings:
+  R1-retained-stop-save-race, R3-retained-save-race, R3-crossed-budget-stop,
+  R3-false-over-budget-halt, R3-false-protection-report, R3-negative-wallet-stop,
+  R3-orphan-inflight-stop. Native correction budget: 200 diff lines. Independent read-only
+  diagnosis (static, no reproduction) estimated 350-600 diff lines with durable tests, so no
+  native correction plan was submitted and the lineage stays open, unapproved. User selected,
+  verbatim: "Corregir T2 fuera de esta revisión (recomendado)". Opened T5 (S9). Non-blocking,
+  out of scope: R3-rounded-stop-budget-coverage (adapter-level rounding of the accepted trigger).
 - L25: T3 advisories closed (R3-001 non-finite final risk, R1-absolute-stop-distance).
   R3-001 root cause: `core/trade_entry.py` derived the final risk inline
   (`float(amount) * abs(float(price) - float(sl_val))`) and compared it as
