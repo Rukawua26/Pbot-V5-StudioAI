@@ -94,6 +94,10 @@ Keep each behavior in its own tested and independently verified work-unit commit
   enforce combined risk budget on final REAL sizing including overrides. Now also covers S8 (R8,
   merged in L17): the min-notional path must veto instead of sizing past the budget, since both
   enforce the same final-budget veto at entry; PAPER/SHADOW regressions required.
+  Post-approval advisories from native review are now closed (L25): a non-finite/non-positive
+  `final_risk_usd` fails closed as invalid input before it can skip the budget comparison, and the
+  REAL stop distance is directional (BUY stop below entry, SELL stop above), so a contradictory
+  stop is invalid input instead of a positive distance.
   Implemented (L18): RED 13 failures + 5 errors of 14 new tests, GREEN 14/14 RC0; shared suites
   green. The stale fixture in tests.test_advanced_runtime_flows (partial-fill test) was fixed with
   parent approval: RISK_PER_TRADE_PCT pinned 0.012, sizing 10 -> 5 units ($5 risk vs $6 budget),
@@ -113,6 +117,54 @@ Keep each behavior in its own tested and independently verified work-unit commit
   Risk: item 2 (filesystem/network containment), item 5 (test execution environment).
 
 ## Log
+- L25: T3 advisories closed (R3-001 non-finite final risk, R1-absolute-stop-distance).
+  R3-001 root cause: `core/trade_entry.py` derived the final risk inline
+  (`float(amount) * abs(float(price) - float(sl_val))`) and compared it as
+  `final_risk_usd > risk_budget_usd * (1.0 + 1e-9)`; with `NaN` that comparison is `False`, so a
+  non-finite risk figure passed the veto instead of failing closed. Fix: one derivation helper
+  `_final_nominal_risk_usd(amount, price, sl_val)` (used only for `final_risk_usd`) and the risk
+  figure now joins `_real_invalid_inputs` at the final REAL site, i.e. it is validated as a
+  financial input (finite and positive) as part of the comparison. Contract unchanged where it
+  already existed: a finite over-budget risk keeps `FINAL_RISK_BUDGET_EXCEEDED` / event
+  `REAL_RISK_BUDGET_VETO`, every other invalid field keeps `REAL_RISK_INPUT_INVALID` with its
+  field list, and a non-finite risk returns the same `REAL_RISK_INPUT_INVALID` event with
+  `invalid_fields: ["final_risk_usd"]` and `site: "final"` (no order, pending intent dropped,
+  signal `VETOED`). With `MAX_RISK_USD` enabled an infinite figure is still owned by the earlier
+  `FINAL_RISK_TOO_HIGH` guard, reason name unchanged. R1 root cause: `_real_stop_distance` used
+  `abs(entry - stop)`, so a contradictory stop passed as a positive distance. Direction
+  convention verified in the code before choosing it: `RiskEngine.get_exit_levels`
+  (`core/risk_engine.py`) derives `entry * (1 - dist)` for BUY and `entry * (1 + dist)` for SELL,
+  and the triple_tf polarity guardrail (`core/trade_entry.py:558-564`, comment "Para BUY, el SL
+  DEBE ser estrictamente inferior... Para SELL... estrictamente superior") fixes it the same way
+  - BUY stop BELOW the entry, SELL stop ABOVE it. Fix: `_real_stop_distance(price, sl_val, side)` returns `None` when
+  `BUY and stop >= entry` or `SELL and stop <= entry`, and both REAL call sites (sizing and
+  final) pass `side`; `stop == entry` keeps today's outcome (a zero distance was already invalid,
+  now reported as the same `stop_distance` field). Unknown/lower-case sides normalize through
+  `normalize_trade_side`, so no currently valid REAL case is rejected. Tests added to
+  `tests/test_real_final_risk_budget.py` (24 -> 24 tests, 4 new: 20 pre-existing untouched):
+  `test_real_stop_on_wrong_side_of_entry_is_rejected` (BUY+101 and SELL+99 subtests:
+  `REAL_RISK_INPUT_INVALID`, `stop_distance`/`site=sizing`, no order, no persisted intent),
+  `test_real_stop_on_correct_side_keeps_the_same_order` (BUY 99 and SELL 101 place the identical
+  `create_precision_order` args and HARD SL price), `test_paper_and_shadow_ignore_the_real_stop_side_rule`
+  (PAPER, SHADOW and SHADOW+mirror store the same contradictory stop with no REAL veto event:
+  PAPER/SHADOW untouched) and `test_real_non_finite_final_risk_fails_closed` (NaN, 0.0, -1.0, and
+  inf with the USD cap disabled: `REAL_RISK_INPUT_INVALID` / `final_risk_usd` / `site=final`, no
+  order, no budget-veto event; plus the guard-ordering pin that inf with `MAX_RISK_USD` enabled
+  stays `FINAL_RISK_TOO_HIGH`). Honest limit: a non-finite risk is not reachable from validated
+  inputs (amount/price/stop are finite positive before this guard), so the NaN is injected at the
+  single derivation boundary with the sizing engine returning a finite amount - defense in depth
+  of the same class as L21's non-finite notional. RED observed on the base code (scratch run with
+  `core/trade_entry.py` restored from HEAD): 7 failures of 24, both contradictory directions and
+  the injected NaN/0.0/-1.0 risks returned `OK` with the order placed. GREEN after: 24/24 RC0.
+  Verification: tests.test_real_final_risk_budget 24, tests.test_advanced_runtime_flows 11,
+  tests.test_execute_order_coverage 62, tests.test_ttf_entry_guardrails 26,
+  tests.test_risk_engine_methods 20 = 143 tests, all rc=0; `ruff check core/ tests/ tools/` RC0;
+  `ruff format --check core/ tests/` RC0 (304 files); `tools/check_no_silent_pass.py` OK;
+  `MYPYPATH=. ./.venv/bin/mypy --explicit-package-bases core/` RC0 (139 sources). Preventive rules
+  recorded in `docs/engineering/memoria-tecnica.md` (derived figures validated before comparison;
+  REAL stop distance is directional, never `abs`). Full suite, commit and independent review
+  remain parent-owned.
+  Risk: item 2 (risk guards), item 3 (shared entry behavior).
 - L24: T2 fourth-pass residual closed (post-place guard-to-save gap) + verifier durable file.
   Root cause: `core/bot_wallet_sync.py` re-validated the adoption window with
   `_adoption_boundary_open` right after `place_hard_sl` returned, then validated the ACK and

@@ -119,6 +119,8 @@ class RealFinalRiskBudgetTest(unittest.TestCase):
         kelly_sizing=None,
         reduced_symbols=(),
         reduced_mult=1.0,
+        side="BUY",
+        final_risk_usd=None,
     ):
         """Run execute_order with pinned config; returns (result, bot, events)."""
         bot = _make_bot(
@@ -161,13 +163,23 @@ class RealFinalRiskBudgetTest(unittest.TestCase):
                     return_value=False,
                 )
             )
+            if final_risk_usd is not None:
+                # Simulates a defective derivation of the nominal risk: the
+                # sizing engine still returns a finite amount.
+                stack.enter_context(
+                    patch(
+                        "core.trade_entry._final_nominal_risk_usd",
+                        return_value=final_risk_usd,
+                        create=True,
+                    )
+                )
             event_mock = stack.enter_context(
                 patch("core.trade_entry.append_execution_event")
             )
             result = execute_order(
                 bot,
                 symbol,
-                "BUY",
+                side,
                 price,
                 1.0,
                 is_shadow=(mode == "SHADOW"),
@@ -536,6 +548,123 @@ class RealFinalRiskBudgetTest(unittest.TestCase):
                 self.assertEqual(
                     [n for n, _ in events if str(n).startswith("REAL_RISK_")], []
                 )
+
+    # --- R1: a contradictory REAL stop direction is invalid input ---
+
+    def test_real_stop_on_wrong_side_of_entry_is_rejected(self):
+        # Convention verified in the code: `RiskEngine.get_exit_levels` and the
+        # triple_tf polarity guardrail both derive a BUY stop BELOW the entry and
+        # a SELL stop ABOVE it. abs(entry - stop) alone turns a contradictory
+        # stop into a positive distance, so it must be rejected as invalid input.
+        cases = (("BUY", 101.0), ("SELL", 99.0))
+        for side, bad_sl in cases:
+            with self.subTest(side=side, sl_val=bad_sl):
+                result, bot, events = self._run(
+                    mode="REAL",
+                    balance=1000.0,
+                    sizing=(1.5, 150.0),
+                    sl_val=bad_sl,
+                    side=side,
+                )
+
+                self.assertEqual(result, INPUT_REASON)
+                self._assert_no_order(bot)
+                bot.brain.save_active_trade_state.assert_not_called()
+                bot.brain.update_signal_alert_status.assert_any_call(ANY, "DISCARDED")
+                invalid = [p for name, p in events if name == INPUT_EVENT]
+                self.assertEqual(len(invalid), 1)
+                self.assertEqual(invalid[0]["invalid_fields"], ["stop_distance"])
+                self.assertEqual(invalid[0]["site"], "sizing")
+                self.assertEqual(invalid[0]["side"], side)
+
+    def test_real_stop_on_correct_side_keeps_the_same_order(self):
+        # Preservation: the directional rule must not reject the valid side of
+        # either direction, and the order sent is byte-identical to before.
+        for side, good_sl in (("BUY", 99.0), ("SELL", 101.0)):
+            with self.subTest(side=side, sl_val=good_sl):
+                result, bot, events = self._run(
+                    mode="REAL",
+                    balance=1000.0,
+                    sizing=(1.5, 150.0),
+                    sl_val=good_sl,
+                    side=side,
+                )
+
+                self.assertNotIn(result, {VETO_REASON, INPUT_REASON})
+                bot.execution.create_precision_order.assert_called_once()
+                args = bot.execution.create_precision_order.call_args.args
+                self.assertEqual(args[:4], ("SOL/USDT", side, 1.5, 100.0))
+                sl_call = bot.execution.place_hard_sl.call_args
+                self.assertAlmostEqual(sl_call.args[3], good_sl)
+                self.assertEqual(bot.active_trades["SOL/USDT"]["sl"], good_sl)
+                self.assertEqual(
+                    [n for n, _ in events if n in {VETO_EVENT, INPUT_EVENT}], []
+                )
+
+    def test_paper_and_shadow_ignore_the_real_stop_side_rule(self):
+        # PAPER/SHADOW never run the REAL stop validation: the same
+        # contradictory stop keeps its previous simulated behaviour.
+        for mode, mirror in (("PAPER", False), ("SHADOW", False), ("SHADOW", True)):
+            with self.subTest(mode=mode, mirror=mirror):
+                result, bot, events = self._run(mode=mode, sl_val=101.0, mirror=mirror)
+
+                self.assertEqual(result, "OK")
+                trade = bot.active_trades["SOL/USDT"]
+                self.assertEqual(trade["sl"], 101.0)
+                self.assertAlmostEqual(trade["amount"], 1.0)
+                bot.execution.create_precision_order.assert_not_called()
+                self.assertEqual(
+                    [n for n, _ in events if n in {VETO_EVENT, INPUT_EVENT}], []
+                )
+
+    # --- R3-001: a non-finite/non-positive final risk is invalid input ---
+
+    def test_real_non_finite_final_risk_fails_closed(self):
+        # A NaN risk makes `final_risk_usd > budget` False and silently passes
+        # the veto, so the risk figure itself is validated as a financial input.
+        # The NaN is injected at the single derivation boundary: the sizing
+        # engine still returns a finite amount, so the entry reaches this guard.
+        cases = (
+            (float("nan"), None),
+            (0.0, None),
+            (-1.0, None),
+            # With the absolute USD cap disabled only the combined budget would
+            # look at the figure; a non-finite one is invalid input regardless.
+            (float("inf"), {"MAX_RISK_USD": 0.0, "RISK_PER_TRADE_PCT": 0.01}),
+        )
+        for bad_risk, pins in cases:
+            with self.subTest(final_risk_usd=bad_risk):
+                result, bot, events = self._run(
+                    mode="REAL",
+                    balance=1000.0,
+                    sizing=(1.5, 150.0),
+                    final_risk_usd=bad_risk,
+                    config_pins=pins,
+                )
+
+                self.assertEqual(result, INPUT_REASON)
+                self._assert_no_order(bot)
+                # A finite amount reached the final guard and the pending
+                # intent was dropped again.
+                bot.risk_engine.calculate_position_size_by_stop.assert_called_once()
+                bot.brain.delete_active_trade_state.assert_called_once()
+                invalid = [p for name, p in events if name == INPUT_EVENT]
+                self.assertEqual(len(invalid), 1)
+                self.assertEqual(invalid[0]["invalid_fields"], ["final_risk_usd"])
+                self.assertEqual(invalid[0]["site"], "final")
+                self.assertEqual([p for name, p in events if name == VETO_EVENT], [])
+
+        # Guard ordering pinned: with the absolute USD cap enabled the earlier
+        # FINAL_RISK_TOO_HIGH guard still owns an infinite figure and its reason
+        # name is unchanged; both routes fail closed with no order.
+        result, bot, _events = self._run(
+            mode="REAL",
+            balance=1000.0,
+            sizing=(1.5, 150.0),
+            final_risk_usd=float("inf"),
+        )
+        self.assertEqual(result, "FINAL_RISK_TOO_HIGH")
+        self._assert_no_order(bot)
 
 
 if __name__ == "__main__":

@@ -197,12 +197,33 @@ def _real_invalid_inputs(**fields: Any) -> list[str]:
     ]
 
 
-def _real_stop_distance(price: Any, sl_val: Any) -> float | None:
+def _real_stop_distance(price: Any, sl_val: Any, side: Any) -> float | None:
+    """Positive REAL stop distance, or None when the stop is contradictory.
+
+    REAL convention (`core/risk_engine.get_exit_levels` and the triple_tf
+    polarity guardrail both derive it): a BUY stop sits strictly below the entry
+    and a SELL stop strictly above it. `abs()` alone would turn a stop on the
+    wrong side of the entry into an apparently valid distance.
+    """
     entry = _optional_positive_finite_float(price)
     stop = _optional_positive_finite_float(sl_val)
     if entry is None or stop is None:
         return None
+    direction = normalize_trade_side(side)
+    if direction == "BUY" and stop >= entry:
+        return None
+    if direction == "SELL" and stop <= entry:
+        return None
     return abs(entry - stop)
+
+
+def _final_nominal_risk_usd(amount: Any, price: Any, sl_val: Any) -> float:
+    """Nominal entry risk in USD, derived in one place for the final guards.
+
+    Single derivation so the REAL guard can validate the figure itself: a
+    non-finite risk makes `risk > budget` False and would silently pass the veto.
+    """
+    return float(amount) * abs(float(price) - float(sl_val))
 
 
 def _real_input_veto(bot, symbol: str, side: str, invalid: list[str], site: str) -> str:
@@ -727,7 +748,7 @@ def execute_order(
 
     if _is_real_entry(is_shadow):
         invalid_sizing = _real_invalid_inputs(
-            stop=sl_val, stop_distance=_real_stop_distance(price, sl_val)
+            stop=sl_val, stop_distance=_real_stop_distance(price, sl_val, side)
         )
         if _optional_float_allow_negative(amount) is None:
             invalid_sizing.append("amount")
@@ -1074,7 +1095,7 @@ def execute_order(
             _drop_pending_intent()
             return "FINAL_SL_TOO_WIDE"
 
-        final_risk_usd = float(amount) * abs(float(price) - float(sl_val))
+        final_risk_usd = _final_nominal_risk_usd(amount, price, sl_val)
         max_risk_usd = float(getattr(Config, "MAX_RISK_USD", 0.0) or 0.0)
         mirror_real = bool(is_shadow) and bool(
             getattr(Config, "SHADOW_MIRROR_REAL_LIMITS", False)
@@ -1098,9 +1119,12 @@ def execute_order(
                 balance=bot.balance,
                 price=price,
                 stop=sl_val,
-                stop_distance=_real_stop_distance(price, sl_val),
+                stop_distance=_real_stop_distance(price, sl_val, side),
                 amount=amount,
                 notional=calculated_position_size,
+                # The risk figure the veto compares is itself a financial input:
+                # NaN/inf comparison is always False and would skip the veto.
+                final_risk_usd=final_risk_usd,
             )
             # Fail closed on a missing/non-finite/non-positive fraction, then use
             # the narrowed float (a None value already landed in invalid_final).

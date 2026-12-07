@@ -139,6 +139,15 @@ Cambios:
 `REAL_RISK_INPUT_INVALID` (evento del mismo nombre) para balance/precio/stop/distancia/cantidad
 no finitos o no positivos, antes de persistir intencion; veto `FINAL_RISK_BUDGET_EXCEEDED`
 (evento `REAL_RISK_BUDGET_VETO`) tras el guard `FINAL_RISK_TOO_HIGH`, con el tamano final.
+- `core/trade_entry.py:_final_nominal_risk_usd` (derivacion unica) y `final_risk_usd` incluido
+en `_real_invalid_inputs` del sitio final: un riesgo no finito o no positivo devuelve
+`REAL_RISK_INPUT_INVALID` (campo `final_risk_usd`, sitio `final`) sin orden. Un riesgo finito
+por encima del presupuesto conserva `FINAL_RISK_BUDGET_EXCEEDED`, y un infinito con
+`MAX_RISK_USD` activo sigue cayendo en `FINAL_RISK_TOO_HIGH`, que es el guard anterior.
+- `core/trade_entry.py:_real_stop_distance(price, sl_val, side)`: rechaza el stop contradictorio
+(BUY con stop >= entrada, SELL con stop <= entrada) devolviendo `None`, que el mismo
+`_real_invalid_inputs` reporta como `stop_distance` en los sitios `sizing` y `final`. Antes
+`abs(entry - stop)` convertia ese stop en una distancia valida y la orden se enviaba.
 
 Reglas preventivas:
 
@@ -146,6 +155,14 @@ Reglas preventivas:
 bajo el mismo presupuesto; nunca subir el tamano para cumplir un minimo si el riesgo excede.
 - PAPER y SHADOW conservan su sizing y minimos anteriores; no aplicar este veto fuera de REAL.
 - No agregar una clave de config para el presupuesto: reutilizar `combined_risk_budget_usd`.
+- Nunca comparar contra un limite una magnitud derivada sin validarla antes: `x > limite` es
+`False` con `NaN`, asi que un riesgo no finito saltaria el veto en silencio. La cifra que el
+veto compara es un input financiero mas y se valida (finita y positiva) antes o como parte de
+la comparacion.
+- En REAL la distancia al stop no se mide con `abs(entry - stop)`: el convenio del codigo es
+stop por DEBAJO de la entrada para BUY y por ENCIMA para SELL (`RiskEngine.get_exit_levels` y
+el guardrail de polaridad triple_tf). Un stop en el lado contrario es entrada invalida
+(`stop_distance`), no una distancia positiva.
 
 ### 2026-12-06 - PC no 24/7: las salidas miden tiempo observado
 
