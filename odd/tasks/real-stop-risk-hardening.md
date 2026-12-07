@@ -148,6 +148,21 @@ Keep each behavior in its own tested and independently verified work-unit commit
     mutate path (T5a verifier advisory).
   T5a commit: 4af2330 - DONE: independent verifier PASS, suite 1815 OK, chaos 8/8, contracts and
   recovery RC0, native review `review-fe06661af90ed7fb` approved and acknowledged.
+  T5b commit: 4bbd2dc - DONE: two independent verifications (the second found and closed one
+  defect: bootstrap kept `sl` at the target instead of the retained trigger), suite 1835 OK,
+  chaos 8/8, contracts and recovery RC0. Native review of the workspace candidate
+  `review-cb2a2274615470e5` never produced a verdict: the reliability reviewer exhausted its
+  128000-token output on reasoning (stopReason length, no candidate issue inferred); the user
+  chose to commit and review per slice, so the commit was reviewed with risk + resilience only in
+  `review-e2650f8f8f179d5f` (approved and acknowledged). The reliability lens remains a
+  declared gap for this candidate: reroute that reviewer or split future candidates smaller.
+  T5c additions from that review: an ambiguous placement exception in bootstrap must not be
+  treated as a plain rejection (`R4-ambiguous-placement-exception-degrades-open`); propagate the
+  per-trade over-budget marker to the saved record (`R4-retained-halt-flag-not-propagated`);
+  reuse the atomic save in `_retain_existing_stop` (`R4-bootstrap-retain-two-phase-write`); pin
+  `sl` to the retained trigger in the classification-retained branch
+  (`R4-retained-within-budget-sl-target-asymmetry`); align the wallet trigger reference with the
+  exchange trigger price (`R1-markprice-not-exchange-trigger-reference`).
   Risk: item 2 (REAL protection guards), item 4 (adoption/close races).
 
 ## Log
