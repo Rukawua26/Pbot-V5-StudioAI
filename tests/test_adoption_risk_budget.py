@@ -105,7 +105,209 @@ class _BudgetTestBase(unittest.TestCase):
         self.assertTrue(bot.halt_system_active)
 
 
-class WalletAdoptionRiskBudgetTest(_BudgetTestBase):
+class _StopPlannerScenarios:
+    """T5b: the budget planner never yields an unplaceable or false-halting stop.
+
+    Shared by both adoption paths; each subclass provides ``_build``/``_run``/
+    ``_events``. A trustworthy reference price (``mark``) is passed explicitly.
+    """
+
+    def _scenario(
+        self,
+        *,
+        entry=100.0,
+        amount=10.0,
+        side="long",
+        stop=None,
+        mark=None,
+        tick=0.01,
+        balance=BALANCE,
+        max_risk=MAX_RISK_USD,
+        place=None,
+        reject_2021=False,
+        no_reference=False,
+        stop_amount=None,
+    ):
+        self._pin()
+        if max_risk != MAX_RISK_USD:
+            patcher = patch.object(Config, "MAX_RISK_USD", max_risk)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        orders = []
+        if stop is not None:
+            holder = "BUY" if side == "long" else "SELL"
+            orders = [
+                _stop_order("sl-ext", "BTC/USDT", holder, stop_amount or amount, stop)
+            ]
+        if reject_2021 and place is None:
+            place = MagicMock(return_value=None)
+        extra = self._NO_REFERENCE_KWARGS if no_reference else {}
+        bot, calls = self._build(
+            entry=entry,
+            amount=amount,
+            position_side=side,
+            open_orders=orders,
+            tick=tick,
+            balance=balance,
+            mark=mark,
+            place=place,
+            **extra,
+        )
+        if reject_2021:
+            bot.execution.last_hard_sl_error = "-2021 Order would immediately trigger"
+        saved_sl = []
+        bot.brain.save_active_trade_state.side_effect = lambda _key, state: (
+            saved_sl.append(state.get("sl")) or True
+        )
+        bot.saved_sl = saved_sl
+        with patch(
+            "core.bot_wallet_sync._emergency_market_close_unprotected"
+        ) as emergency_close:
+            self._run(bot)
+        bot.emergency_close = emergency_close
+        return bot, calls
+
+    def _assert_retained_and_halted(self, bot, calls):
+        trade = bot.active_trades["BTC/USDT"]
+        self.assertEqual(calls, [])
+        bot.execution.place_hard_sl.assert_not_called()
+        bot.execution.cancel_order.assert_not_called()
+        self.assertEqual(trade["sl_exchange_order_id"], "sl-ext")
+        self.assertEqual(trade["status"], "OPEN")
+        self._assert_entry_blocked(bot)
+        payloads = _budget_events(self._events())
+        self.assertEqual(len(payloads), 1)
+        self.assertTrue(payloads[0]["protection_verified"])
+
+    def _assert_retained_in_budget(self, bot, calls):
+        trade = bot.active_trades["BTC/USDT"]
+        self.assertEqual(calls, [])
+        bot.execution.place_hard_sl.assert_not_called()
+        bot.execution.cancel_order.assert_not_called()
+        self.assertEqual(trade["sl_exchange_order_id"], "sl-ext")
+        self.assertFalse(bot.halt_system_active)
+        self.assertFalse(bot.is_paused)
+        self.assertEqual(_budget_events(self._events()), [])
+
+    def test_nonpositive_budget_target_is_bounded_to_a_positive_stop(self):
+        # entry 100 x 0.2 with a $20 budget: the raw budget stop is 0 (< 0 for
+        # smaller sizes). Pre-T2 the wallet stop was a positive 95.
+        bot, calls = self._scenario(
+            amount=0.2, balance=4000.0, max_risk=20.0, mark=100.0
+        )
+        trade = bot.active_trades["BTC/USDT"]
+        # The repair path replaces an invalid stop with its own 0.5% default, so
+        # the stop recorded at adoption time is what proves the planner bound.
+        self.assertGreater(min(bot.saved_sl), 0.0)
+        self.assertGreater(trade["sl"], 0.0)
+        self.assertLessEqual((100.0 - trade["sl"]) * 0.2, 20.0 + 1e-9)
+        self.assertEqual(calls, [("place", trade["sl"])])
+        self.assertEqual(trade["status"], "OPEN")
+        self.assertFalse(bot.halt_system_active)
+
+    def test_crossed_budget_target_keeps_verified_existing_stop_and_halts(self):
+        for side, mark, stop in (("long", 99.0, 98.5), ("short", 101.0, 101.5)):
+            with self.subTest(side=side):
+                bot, calls = self._scenario(side=side, mark=mark, stop=stop)
+                self._assert_retained_and_halted(bot, calls)
+
+    def test_crossed_budget_target_without_protection_keeps_failsafe(self):
+        bot, _calls = self._scenario(mark=99.0, place=MagicMock(return_value=None))
+        trade = bot.active_trades["BTC/USDT"]
+        self.assertIn(trade["status"], {"HARD_SL_UNPROTECTED", "ADOPTED_UNPROTECTED"})
+        self.assertFalse(trade.get("sl_exchange_order_id"))
+        self._assert_entry_blocked(bot)
+        payloads = _budget_events(self._events())
+        self.assertEqual(len(payloads), 1)
+        self.assertFalse(payloads[0]["protection_verified"])
+
+    def test_profitable_retained_stop_is_not_an_over_budget_halt(self):
+        for side, mark, stop in (("long", 101.0, 100.1), ("short", 99.0, 99.9)):
+            with self.subTest(side=side):
+                bot, calls = self._scenario(
+                    side=side, amount=100.0, tick=0.1, mark=mark, stop=stop
+                )
+                self._assert_retained_in_budget(bot, calls)
+
+    def test_on_grid_stop_within_budget_is_placed_without_halt(self):
+        # entry 100.005, tick 0.01, qty 100, budget $0.50: 100.00 is on the
+        # grid, placeable (market 101) and costs exactly the budget.
+        for side, entry, mark, stop in (
+            ("long", 100.005, 101.0, 100.0),
+            ("short", 99.995, 99.0, 100.0),
+        ):
+            with self.subTest(side=side, existing=False):
+                bot, calls = self._scenario(
+                    side=side, entry=entry, amount=100.0, balance=100.0, mark=mark
+                )
+                self.assertEqual(calls, [("place", stop)])
+                self.assertFalse(bot.halt_system_active)
+                self.assertEqual(_budget_events(self._events()), [])
+        for side, entry, mark in (("long", 100.005, 101.0), ("short", 99.995, 99.0)):
+            with self.subTest(side=side, existing=True):
+                bot, calls = self._scenario(
+                    side=side,
+                    entry=entry,
+                    amount=100.0,
+                    balance=100.0,
+                    mark=mark,
+                    stop=100.0,
+                )
+                self._assert_retained_in_budget(bot, calls)
+
+    def test_rejected_replacement_never_discards_verified_existing_stop(self):
+        # Pre-existing S3 gap (R3-crossed-budget-stop): the replacement is
+        # rejected (-2021) while a full-size stop is in the book. That stop is
+        # the protection: recorded with its real trigger, never closed over or
+        # cancelled, and the exposure HALTs for manual resolution. Without a
+        # reference, and with a reference that wrongly says "not crossed"
+        # (mark price is not the last price the exchange triggers on).
+        for side, stop, mark in (("long", 98.5, 101.0), ("short", 101.5, 99.0)):
+            for label, kwargs in (
+                ("no_reference", {"no_reference": True}),
+                ("mark_not_crossed", {"mark": mark}),
+            ):
+                with self.subTest(side=side, reference=label):
+                    bot, calls = self._scenario(
+                        side=side, stop=stop, reject_2021=True, **kwargs
+                    )
+                    trade = bot.active_trades["BTC/USDT"]
+                    self.assertEqual(calls, [])
+                    bot.emergency_close.assert_not_called()
+                    bot.execution.cancel_order.assert_not_called()
+                    self.assertEqual(trade["sl_exchange_order_id"], "sl-ext")
+                    self.assertEqual(trade["sl"], stop)
+                    self.assertEqual(trade["status"], "OPEN")
+                    self._assert_entry_blocked(bot)
+                    payloads = _budget_events(self._events())
+                    self.assertEqual(len(payloads), 1)
+                    self.assertTrue(payloads[0]["protection_verified"])
+                    self.assertEqual(payloads[0]["retained_trigger"], stop)
+                    self.assertGreater(payloads[0]["nominal_risk_usd"], BUDGET_USD)
+
+    def test_rejected_replacement_without_verified_stop_keeps_failsafe(self):
+        # No stop, or a stop that does not cover the whole position, is not
+        # verified protection: today's emergency fail-safe is unchanged.
+        for label, kwargs in (
+            ("no_stop", {}),
+            ("partial_stop", {"stop": 98.5, "stop_amount": 5.0}),
+        ):
+            with self.subTest(case=label):
+                bot, _calls = self._scenario(
+                    reject_2021=True, no_reference=True, **kwargs
+                )
+                trade = bot.active_trades["BTC/USDT"]
+                self.assertEqual(bot.emergency_close.call_count, self._EMERGENCY_CLOSES)
+                if self._FAILSAFE_STATUS:
+                    self.assertEqual(trade["status"], self._FAILSAFE_STATUS)
+                if label == "no_stop":
+                    self.assertFalse(trade.get("sl_exchange_order_id"))
+                if self._FAILSAFE_STATUS:
+                    self._assert_entry_blocked(bot)
+                bot.execution.cancel_order.assert_not_called()
+
+
+class WalletAdoptionRiskBudgetTest(_StopPlannerScenarios, _BudgetTestBase):
     """core.bot_wallet_sync.sync_wallet adoption path (section C)."""
 
     def _wallet_bot(
@@ -118,6 +320,7 @@ class WalletAdoptionRiskBudgetTest(_BudgetTestBase):
         place=None,
         tick=0.01,
         balance=BALANCE,
+        mark=None,
     ):
         calls = []
         positions = [
@@ -130,6 +333,8 @@ class WalletAdoptionRiskBudgetTest(_BudgetTestBase):
                 "info": {},
             }
         ]
+        if mark is not None:
+            positions[0]["markPrice"] = mark
 
         def _default_place(symbol, side, qty, stop_price, **_kwargs):
             calls.append(("place", float(stop_price)))
@@ -166,6 +371,18 @@ class WalletAdoptionRiskBudgetTest(_BudgetTestBase):
         )
         return bot, calls
 
+    _build = _wallet_bot
+    _NO_REFERENCE_KWARGS: dict = {}
+    # The -2021 rejection reaches the wallet's emergency market close.
+    _EMERGENCY_CLOSES = 1
+    _FAILSAFE_STATUS = None  # the (mocked) close owns the final state
+
+    def _run(self, bot):
+        sync_wallet(bot)
+
+    def _events(self):
+        return self.wallet_events
+
     def test_adoption_stop_fits_combined_risk_budget(self):
         self._pin()
         bot, calls = self._wallet_bot()
@@ -185,7 +402,7 @@ class WalletAdoptionRiskBudgetTest(_BudgetTestBase):
         self._pin()
         bot, calls = self._wallet_bot(
             amount=100.0,
-            open_orders=[_stop_order("sl-existing", "BTC/USDT", "BUY", 100.0, 99.95)],
+            open_orders=[_stop_order("sl-existing", "BTC/USDT", "BUY", 100.0, 99.9)],
             tick=0.1,
         )
 
@@ -494,9 +711,13 @@ class WalletAdoptionRiskBudgetTest(_BudgetTestBase):
         self.assertEqual(invalid_ack.call_args.args[3], 99.5)
         bot.execution.cancel_order.assert_not_called()
         trade = bot.active_trades["BTC/USDT"]
-        self.assertEqual(trade["status"], "HARD_SL_UNPROTECTED")
+        # The invalid ACK is never credited; the verified full-size stale stop
+        # stays as THE protection (its own id and trigger) and the exposure HALTs.
+        self.assertEqual(trade["status"], "OPEN")
         self.assertEqual(trade["sl_exchange_order_id"], "sl-stale")
+        self.assertEqual(trade["sl"], 96.0)
         self._assert_entry_blocked(bot)
+        self.assertEqual(len(_budget_events(self.wallet_events)), 1)
 
     def test_over_budget_unverifiable_protection_keeps_failsafe(self):
         self._pin()
@@ -551,8 +772,25 @@ class WalletAdoptionRiskBudgetTest(_BudgetTestBase):
         self.assertFalse(bot.halt_system_active)
 
 
-class BootstrapAdoptionRiskBudgetTest(_BudgetTestBase):
+class BootstrapAdoptionRiskBudgetTest(_StopPlannerScenarios, _BudgetTestBase):
     """core.reconciliation.reconcile_bootstrap_state adoption path (Caso 1)."""
+
+    def test_rejected_replacement_within_budget_records_real_trigger_as_sl(self):
+        # A weaker stop that is still within budget is kept when the tighter
+        # replacement is rejected; `sl` must be its real trigger, or the next
+        # wallet cycle sees an uncovered `sl` and flattens a protected position.
+        self._pin()
+        with patch.object(Config, "MAX_RISK_USD", 50.0):
+            bot, _ = self._bootstrap_bot(
+                open_orders=[_stop_order("sl-ext", "BTC/USDT", "BUY", 10.0, 96.0)],
+                balance=10000.0,
+            )
+            bot.execution.place_hard_sl = MagicMock(return_value=None)
+            reconcile_bootstrap_state(bot)
+        trade = bot.active_trades["BTC/USDT"]
+        self.assertEqual(trade["status"], "OPEN")
+        self.assertEqual(trade["sl_exchange_order_id"], "sl-ext")
+        self.assertEqual(trade["sl"], 96.0)
 
     def _bootstrap_bot(
         self,
@@ -564,6 +802,8 @@ class BootstrapAdoptionRiskBudgetTest(_BudgetTestBase):
         place=None,
         tick=0.01,
         balance=BALANCE,
+        mark=None,
+        ticker_fails=False,
     ):
         calls = []
         positions = [
@@ -607,13 +847,27 @@ class BootstrapAdoptionRiskBudgetTest(_BudgetTestBase):
             exchange=SimpleNamespace(markets=_markets(tick)),
             fetch_positions=MagicMock(return_value=positions),
             fetch_open_orders=MagicMock(return_value=list(open_orders)),
-            fetch_ticker=MagicMock(return_value={"last": entry}),
+            fetch_ticker=MagicMock(side_effect=RuntimeError("ticker down"))
+            if ticker_fails
+            else MagicMock(return_value={"last": entry if mark is None else mark}),
             place_hard_sl=place
             if place is not None
             else MagicMock(side_effect=_default_place),
             cancel_order=MagicMock(side_effect=_cancel),
         )
         return bot, calls
+
+    _build = _bootstrap_bot
+    _NO_REFERENCE_KWARGS = {"ticker_fails": True}
+    # Bootstrap has no emergency close: it ends ADOPTED_UNPROTECTED + HALT.
+    _EMERGENCY_CLOSES = 0
+    _FAILSAFE_STATUS = "ADOPTED_UNPROTECTED"
+
+    def _run(self, bot):
+        reconcile_bootstrap_state(bot)
+
+    def _events(self):
+        return self.bootstrap_events
 
     def test_adoption_stop_fits_combined_risk_budget(self):
         self._pin()
@@ -635,7 +889,7 @@ class BootstrapAdoptionRiskBudgetTest(_BudgetTestBase):
         self._pin()
         bot, calls = self._bootstrap_bot(
             amount=100.0,
-            open_orders=[_stop_order("sl-existing", "BTC/USDT", "BUY", 100.0, 99.95)],
+            open_orders=[_stop_order("sl-existing", "BTC/USDT", "BUY", 100.0, 99.9)],
             tick=0.1,
         )
 
@@ -779,8 +1033,12 @@ class BootstrapAdoptionRiskBudgetTest(_BudgetTestBase):
         self.assertEqual(calls, [])
         bot.execution.cancel_order.assert_not_called()
         trade = bot.active_trades["BTC/USDT"]
-        self.assertEqual(trade["status"], "ADOPTED_UNPROTECTED")
+        # No replacement is credited; the verified full-size stale stop is kept.
+        self.assertEqual(trade["status"], "OPEN")
+        self.assertEqual(trade["sl_exchange_order_id"], "sl-stale")
+        self.assertEqual(trade["sl"], 96.0)
         self._assert_entry_blocked(bot)
+        self.assertEqual(len(_budget_events(self.bootstrap_events)), 1)
 
     def test_paper_mode_adopts_nothing(self):
         self._pin()
@@ -825,6 +1083,69 @@ class PlanAdoptionStopBoundaryTest(_BudgetTestBase):
         self.assertAlmostEqual(one_tick_over["target_stop"], 99.99, places=12)
         self.assertAlmostEqual(one_tick_over["achievable_stop"], 99.99, places=12)
         self.assertGreater(one_tick_over["nominal_risk_usd"], BUDGET_USD)
+
+    def _plan(self, **overrides):
+        kwargs = dict(
+            entry=100.0,
+            amount=10.0,
+            side="BUY",
+            balance=BALANCE,
+            risk_fraction=RISK_FRACTION,
+            price_tick=0.01,
+        )
+        kwargs.update(overrides)
+        return plan_adoption_stop(**kwargs)
+
+    def test_target_is_never_nonpositive(self):
+        self._pin()
+        with patch.object(Config, "MAX_RISK_USD", 20.0):
+            plan = self._plan(amount=0.1, balance=4000.0, reference_price=100.0)
+        # Raw budget stop is entry - 20 / 0.1 = -100; bounded to the pre-T2 95.
+        self.assertAlmostEqual(plan["target_stop"], 95.0, places=9)
+        self.assertGreater(plan["required_stop"], 0.0)
+        self.assertFalse(plan["over_budget"])
+
+    def test_crossed_budget_target_is_over_budget_for_both_sides(self):
+        self._pin()
+        for side, reference, crossed in (
+            ("BUY", 99.0, True),
+            ("BUY", 99.5, True),  # the stop would equal the trigger reference
+            ("BUY", 99.6, False),
+            ("SELL", 101.0, True),
+            ("SELL", 100.5, True),
+            ("SELL", 100.4, False),
+        ):
+            with self.subTest(side=side, reference=reference):
+                plan = self._plan(side=side, reference_price=reference)
+                self.assertIs(plan["crossed"], crossed)
+                self.assertIs(plan["over_budget"], crossed)
+
+    def test_unknown_reference_is_never_reported_as_not_crossed(self):
+        self._pin()
+        for reference in (None, 0.0, -1.0, float("nan"), "bad", True):
+            with self.subTest(reference=reference):
+                plan = self._plan(reference_price=reference)
+                self.assertIsNone(plan["crossed"])
+                self.assertAlmostEqual(plan["target_stop"], 99.5, places=9)
+
+    def test_target_is_on_the_tick_grid_and_inside_the_budget(self):
+        self._pin()
+        plan = self._plan(
+            entry=100.005, amount=100.0, balance=100.0, reference_price=101.0
+        )
+        self.assertAlmostEqual(plan["target_stop"], 100.0, places=9)
+        self.assertFalse(plan["over_budget"])
+        self.assertAlmostEqual(plan["nominal_risk_usd"], 0.5, places=9)
+        plan = self._plan(
+            entry=100.0, amount=10.0, price_tick=0.1, reference_price=101.0
+        )
+        self.assertAlmostEqual(plan["target_stop"], 99.5, places=9)
+        plan = self._plan(
+            entry=100.0, amount=10.07, price_tick=0.1, reference_price=101.0
+        )
+        # 100 - 5 / 10.07 = 99.5035: the next grid price at or above it.
+        self.assertAlmostEqual(plan["target_stop"], 99.6, places=9)
+        self.assertLessEqual(plan["nominal_risk_usd"], BUDGET_USD + 1e-9)
 
 
 if __name__ == "__main__":

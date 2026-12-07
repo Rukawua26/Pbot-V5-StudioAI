@@ -33,8 +33,11 @@ class DrillBrain:
 
 
 class DrillExecution:
-    def __init__(self, *, hard_sl_ok: bool = True):
+    def __init__(self, *, hard_sl_ok: bool = True, last_price: float = 50000.0):
         self._hard_sl_ok = hard_sl_ok
+        # Market at the entry by default: the budget stop sits below it and is
+        # placeable. A lower price makes the budget stop already crossed.
+        self._last_price = last_price
         self.place_hard_sl_calls = []
         self.fetch_positions_calls = 0
         self.fetch_open_orders_calls = 0
@@ -55,7 +58,7 @@ class DrillExecution:
         return []
 
     def fetch_ticker(self, _symbol):
-        return {"last": 49950.0}
+        return {"last": self._last_price}
 
     def place_hard_sl(
         self, symbol, side, amount, stop_price, client_order_id=None, params=None
@@ -189,11 +192,36 @@ def _scenario_positions_failure_halts() -> dict:
     }
 
 
+def _scenario_crossed_budget_stop_halts() -> dict:
+    """Restart with the market already through the budget stop (S3)."""
+    bot = _build_bot(DrillExecution(last_price=49950.0))
+    elapsed_s = _run_with_real_config(bot)
+    trade = bot.active_trades.get("BTC/USDT") or {}
+    reasons = [row[1] for row in bot.brain.error_snapshots]
+    safe_halt = (
+        bool(bot.halt_system_active)
+        and "ADOPTION_RISK_BUDGET_EXCEEDED" in reasons
+    )
+    return {
+        "ok": safe_halt,
+        "scenario": "restart_orphan_crossed_budget_stop_halts",
+        "elapsed_seconds": round(elapsed_s, 6),
+        "target_seconds": 30.0,
+        "within_target": elapsed_s < 30.0,
+        "active_trade_status": trade.get("status"),
+        "hard_sl_calls": len(bot.execution.place_hard_sl_calls),
+        "halt_system_active": bool(bot.halt_system_active),
+        "error_reasons": reasons,
+        "errors": list(bot.brain.error_snapshots),
+    }
+
+
 def run_recovery_drill() -> dict:
     scenarios = [
         _scenario_orphan_adopted_after_hard_sl(),
         _scenario_orphan_hard_sl_failure_halts(),
         _scenario_positions_failure_halts(),
+        _scenario_crossed_budget_stop_halts(),
     ]
     primary = dict(scenarios[0])
     primary["ok"] = all(row.get("ok") for row in scenarios)

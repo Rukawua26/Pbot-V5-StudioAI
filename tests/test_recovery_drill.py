@@ -28,6 +28,17 @@ class RecoveryDrillTest(unittest.TestCase):
             scenarios["restart_fetch_positions_ambiguous_halts"]["halt_system_active"]
         )
 
+    def test_recovery_drill_halts_when_budget_stop_is_already_crossed(self):
+        # Market already below the budget stop of an adopted long: the stop is
+        # crossed, so the adoption must HALT (S3), never pass as compliant.
+        report = run_recovery_drill()
+        scenarios = {row["scenario"]: row for row in report["scenarios"]}
+        crossed = scenarios["restart_orphan_crossed_budget_stop_halts"]
+
+        self.assertTrue(crossed["ok"])
+        self.assertTrue(crossed["halt_system_active"])
+        self.assertIn("ADOPTION_RISK_BUDGET_EXCEEDED", crossed["error_reasons"])
+
 
 if __name__ == "__main__":
     unittest.main()

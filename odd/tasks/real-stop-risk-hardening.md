@@ -130,7 +130,8 @@ Keep each behavior in its own tested and independently verified work-unit commit
     (`R1-retained-stop-save-race`, `R3-retained-save-race`): identity/OPEN check, mutation and save
     inside one `bot.lock` with `bot.db_lock` nested, status checked before overwrite, no network
     inside either lock.
-  - T5b: the budget planner never yields a nonpositive, crossed or off-grid target, and does not
+  - T5b (IMPLEMENTED, L28; local gates green, independent verification + native review + commit
+    pending; diff ~690 lines vs the 400 target, accepted): the budget planner never yields a nonpositive, crossed or off-grid target, and does not
     HALT a position whose actual retained stop is within budget (`R3-negative-wallet-stop`,
     `R3-crossed-budget-stop`, `R3-false-over-budget-halt`). A crossed budget target keeps verified
     protection + HALT (S3); never moves a stop outward and calls it compliant.
@@ -138,9 +139,107 @@ Keep each behavior in its own tested and independently verified work-unit commit
     presence of a stop id (`R3-false-protection-report`); a stop the exchange accepted after the
     adoption window closed is reconciled by its exact returned identity, else HALT for manual
     resolution - never cancel arbitrary stops, never retry placement (`R3-orphan-inflight-stop`).
+    Also from the T5a native review (`review-fe06661af90ed7fb`, approved, advisories only): the
+    repair replacement left in the book when the existing-stop write is skipped after a close
+    (`R1-001`, same orphan class); pin `require_open` at the reservation and existing-stop sites
+    with moved-status tests in both directions (`R3-require-open-sites-unpinned`); name the
+    observed skip cause in the `_persist_live_trade` log (`R2-001`, `R3-skip-log-conflates-causes`);
+    move `sl_exchange_order_id = owned_stop_id` in `_adopt_trade_protection` into the guarded
+    mutate path (T5a verifier advisory).
+  T5a commit: 4af2330 - DONE: independent verifier PASS, suite 1815 OK, chaos 8/8, contracts and
+  recovery RC0, native review `review-fe06661af90ed7fb` approved and acknowledged.
   Risk: item 2 (REAL protection guards), item 4 (adoption/close races).
 
 ## Log
+- L28: T5b (S2/S3/S5/S6/S9) budget planner hardened (`R3-negative-wallet-stop`,
+  `R3-crossed-budget-stop`, `R3-false-over-budget-halt`). Root cause (`core/reconciliation.py`
+  `plan_adoption_stop`): the target was `entry -/+ budget/amount` with no bounds: nonpositive for
+  small positions (wallet then silently fell back to the repair path's 0.5% default; a negative
+  stop was persisted), never compared with the market, so a crossed target superseded a valid
+  full-size stop with a placement that cannot succeed; and `over_budget` meant only
+  `budget_distance < tick` (entry-based), so a profitable retained stop (100.1 at market 101) or an
+  on-grid stop at the budget (100.00 for entry 100.005) HALTed. Fix: `plan_adoption_stop` gains
+  `reference_price`; target = budget level (nonpositive long bound to the pre-T2 95%) snapped to the
+  tick grid toward the protective side, always positive; with a reference, `crossed` (target at or
+  beyond the market) => `over_budget`, `achievable_stop` = tightest grid trigger the market allows;
+  without it `crossed=None` (never assumed False) and the legacy one-tick loss-side floor stays.
+  `classify_adoption_stops(plan=...)`: a KNOWN-crossed target retains the most protective verified
+  full-coverage stop (readable trigger, covers the position) instead of replacing; nothing is moved
+  outward, cancelled or reduced. New `adoption_over_budget` judges a retained stop on its own
+  trigger with directional loss (profitable => within budget); a stop with unreadable trigger cannot
+  claim compliance. Retained over-budget records its real trigger as `trade["sl"]`; the event
+  carries the retained trigger, `crossed` and `reference_price`. Reference price: wallet = `markPrice`
+  already in the `fetch_positions` payload (no extra call, nothing fetched under a lock); bootstrap =
+  the ticker it already fetches (`last`, the STOP_MARKET trigger reference) with the position
+  `markPrice` as fallback. Client ids unchanged; PAPER/SHADOW untouched (adoption paths exit early).
+  Deliberate limit: with NO reference price the planner does not HALT or retain a weaker stop
+  preemptively; the create-validate-cancel path is unchanged (the exchange rejecting a crossed stop
+  keeps the old stop and the existing fail-safe/HALT; its acceptance proves placeability). Retaining
+  on unknown would break `tests.test_adoption_guard_boundaries` (outside the edit surface, fixtures
+  have no `markPrice`).
+  RED (`tests.test_adoption_risk_budget`, core restored from HEAD, RC1, 41 run, 19 failures + 14
+  errors): `reference_price` TypeError on the 4 plan tests (3 cases + 6 unknown-reference subcases);
+  wallet and bootstrap `crossed ... keeps_verified_existing_stop` (`[('place', 99.5), ('cancel',
+  'sl-ext')] != []`, long; `[('place', 100.5), ...]`, short), `crossed ... keeps_failsafe` (`0 != 1`
+  budget events), `profitable_retained` (`True is not false`, HALT on 100.1 / 99.9),
+  `on_grid_stop` (`[('place', 99.995)] != [('place', 100.0)]`, existing stop HALTed),
+  wallet `nonpositive` (`0.0 not greater than 0.0`). Bootstrap nonpositive is not RED: its legacy
+  preferred stop (98) masks the planner; the unit tests cover the planner for both paths.
+  GREEN: 5 suites 137 tests RC0 (guard_boundaries/reconciliation/wallet_sync_sl_recovery/
+  shadow_wallet_runtime unchanged and green). Two pre-existing over-budget tests changed their
+  existing stop 99.95 -> 99.9 (99.95 costs exactly the $5 budget, so it is no longer over budget).
+  Checks: ruff check RC0; ruff format --check RC0 (304); mypy RC0 (139); check_no_silent_pass OK.
+  Rule added to `docs/engineering/memoria-tecnica.md`. Not touched (T5c): adapter rounding warning,
+  `protection_verified`, in-flight orphans, T5a advisories. Diff ~550 lines (core 316, tests 231)
+  vs the 400 target: no test was weakened; the parent decides acceptance.
+  L28 addendum (parent decisions after independent verification: size overrun accepted; S3 gap of
+  `R3-crossed-budget-stop` closed). Extra root cause (pre-existing, identical on HEAD): a rejected
+  or unverified replacement discarded a verified existing stop. Wallet: with a full-size 98.5 stop
+  in the book and `place_hard_sl` -> None + `-2021`, `_ensure_hard_sl_attached` called
+  `_emergency_market_close_unprotected` (automatic flatten of a protected position). Bootstrap
+  (ticker down, no markPrice): `ADOPTED_UNPROTECTED`, `sl_exchange_order_id=None`, the 98.5 stop
+  left in the book unrecorded. The same rejection also happens WITH a reference (advisory B: the
+  wallet reference is markPrice, STOP_MARKET triggers on last price). Fix, one rule on both paths:
+  when the replacement is rejected, its ACK invalid, or (bootstrap) placing raises, and
+  `most_protective_verified_stop(superseded)` (readable trigger, covers the whole position, plan
+  known) exists, that stop is recorded as the protection (id, client id, its real trigger as `sl`,
+  status OPEN) and the adoption HALTs with `ADOPTION_RISK_BUDGET_EXCEEDED` (`retained_trigger`
+  = its trigger, `protection_verified` true); no emergency close, no cancel. Wallet:
+  `_ensure_hard_sl_attached(fallback={"stop": order})` records it through `_persist_live_trade`
+  (identity/OPEN check, mutation and save in one `bot.lock` + nested `db_lock`) and sets
+  `fallback["retained"]`; `_adopt_trade_protection` then judges over budget on that stop. Without a
+  verified stop (none, partial size, unreadable trigger, or no plan) today's fail-safe is
+  unchanged. Not done: preferring retention over a replacement attempt when `crossed is None`
+  (the rejection rule already covers it and keeps replacement flows exercised; the guard-boundary
+  fixtures needed no edit). Advisory C: the event gains `nominal_risk_basis`
+  (`retained_stop` | `planned_target`) so a figure for an unplaceable target is not read as the
+  retained stop's risk. Two existing tests changed expectations to the new rule (same intent, "an
+  invalid replacement is never credited"): `test_invalid_replacement_keeps_superseded_protection`
+  (wallet and bootstrap: stale full-size stop kept as protection + HALT instead of unprotected) and
+  `tests.test_reconciliation...test_bootstrap_discovery_and_new_ack_require_adequate_trigger`
+  (weaker readable full-size stops 90/110 kept; the unreadable-trigger case still ends
+  `ADOPTED_UNPROTECTED`).
+  RED (tests.test_adoption_risk_budget on the tree before this fix, RC1, 45 run, 4 failures + 4
+  errors, all `test_rejected_replacement_never_discards_verified_existing_stop` subcases:
+  wallet `Expected '_emergency_market_close_unprotected' to not have been called. Called 1
+  times.` for long/short x no-reference/mark-not-crossed; bootstrap `KeyError:
+  'sl_exchange_order_id'` for the same four); the no-verified-stop fail-safe regression
+  (`..._without_verified_stop_keeps_failsafe`, no stop + partial stop, both paths) passed on the
+  old tree by design. GREEN: 5 suites 141 tests RC0 (guard_boundaries, wallet_sync_sl_recovery and
+  shadow_wallet_runtime unedited). Checks: ruff check RC0; ruff format --check RC0 (304); mypy RC0
+  (139); check_no_silent_pass OK. Diff now ~690 lines of code+tests (accepted).
+  Parent follow-up after the second independent verification (delta PASS, one low-severity
+  defect): bootstrap `_retain_existing_stop` set `sl` to the real trigger only when over budget,
+  so a weaker but within-budget stop kept after a rejected replacement stayed with `sl=98` vs a
+  stop at 96 and the next wallet cycle re-placed, got -2021 and flattened. Fix: `sl` is always the
+  real retained trigger (same as the wallet fallback). RED `98.0 != 96.0`
+  (`test_rejected_replacement_within_budget_records_real_trigger_as_sl`); GREEN 142 focused tests.
+  Full suite then failed only `tests.test_recovery_drill` (CI gate `tools/recovery_drill.py` RC1):
+  its "orphan adopted after HARD SL" fixture was a crossed case (long 0.1 @ 50000, last 49950,
+  budget $2 -> stop 49980 above market, a real exchange rejects it with -2021). The old drill
+  encoded the native defect. Fixture now puts the market at the entry (assertions unchanged)
+  and a new scenario `restart_orphan_crossed_budget_stop_halts` pins the crossed HALT. RED
+  (KeyError + old scenario failing), GREEN 3/3, drill RC0.
 - L27: T5a (S2/S3/S5/S6/S9) retained-stop / repair-reservation / existing-stop saves made
   atomic with the live-record check. Root cause (`core/bot_wallet_sync.py`):
   `_adopt_retained_hard_sl` set sl ids and `status="OPEN"` BEFORE its guard (so a status moved by a

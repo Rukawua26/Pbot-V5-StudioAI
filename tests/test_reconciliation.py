@@ -1166,11 +1166,15 @@ class BootstrapTriggerCoverageTest(unittest.TestCase):
     @patch("core.reconciliation.OperationalConfig.ORPHAN_SL_ATR_MULTIPLIER", 2.0)
     def test_bootstrap_discovery_and_new_ack_require_adequate_trigger(self, telegram):
         # The existing bootstrap target is 98 for BUY, 102 for SELL (entry/market 100).
+        # "weaker": a verified full-size stop that misses the target. The invalid
+        # replacement ACK is never credited, but that stop stays as the
+        # protection (S3) with its own id and trigger; an unreadable trigger is
+        # not verified and keeps the unprotected fail-safe.
         for side, trigger, adequate in (
             ("BUY", None, False),
-            ("BUY", 90, False),
+            ("BUY", 90, "weaker"),
             ("BUY", 105, True),
-            ("SELL", 110, False),
+            ("SELL", 110, "weaker"),
             ("SELL", 95, True),
         ):
             with self.subTest(side=side, trigger=trigger):
@@ -1200,11 +1204,17 @@ class BootstrapTriggerCoverageTest(unittest.TestCase):
                 bot = self._bot(execution)
                 reconcile_bootstrap_state(bot)
                 trade = bot.active_trades["ETH/USDT"]
-                if adequate:
+                if adequate is True:
                     execution.place_hard_sl.assert_not_called()
                     self.assertEqual(trade["sl_exchange_order_id"], "existing-sl")
                     self.assertEqual(trade["status"], "OPEN")
                     self.assertFalse(bot.halt_system_active)
+                elif adequate == "weaker":
+                    execution.place_hard_sl.assert_called_once()
+                    self.assertEqual(trade["sl_exchange_order_id"], "existing-sl")
+                    self.assertEqual(trade["sl"], trigger)
+                    self.assertEqual(trade["status"], "OPEN")
+                    self.assertTrue(bot.halt_system_active)
                 else:
                     execution.place_hard_sl.assert_called_once()
                     self.assertEqual(trade["status"], "ADOPTED_UNPROTECTED")

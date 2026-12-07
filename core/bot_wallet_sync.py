@@ -9,13 +9,17 @@ from core.execution_safety import (
 )
 from core.execution_telemetry import append_execution_event
 from core.reconciliation import (
+    adoption_over_budget,
     adoption_risk_budget_details,
+    adoption_stop_trigger,
     cancel_superseded_adoption_stops,
     classify_adoption_stops,
     generate_child_client_order_id,
     generate_order_ids,
     halt_adoption_risk_budget,
+    most_protective_verified_stop,
     plan_adoption_stop,
+    reference_price_from_position,
 )
 from core.symbol_utils import normalize_position_symbol
 from core.time_utils import parse_datetime_utc, utc_now
@@ -344,9 +348,20 @@ def _persist_live_trade(
 
 
 def _ensure_hard_sl_attached(
-    bot, symbol: str, trade: dict, info: dict, guard=None, trade_key=None
+    bot,
+    symbol: str,
+    trade: dict,
+    info: dict,
+    guard=None,
+    trade_key=None,
+    fallback=None,
 ):
     """Attach or repair the HARD SL, re-validating optional caller boundaries.
+
+    ``fallback`` (adoption only) is ``{"stop": order}``: an independently verified
+    full-coverage stop already in the book. If the replacement is rejected or its
+    ACK is not valid, that stop is recorded as the protection (``fallback["retained"]``
+    becomes True) instead of reaching the emergency close; it is never cancelled.
 
     ``guard(boundary) -> bool`` is supplied by the adoption path: it re-checks the
     adoption window before every network call and every write, so a trade closed
@@ -542,6 +557,35 @@ def _ensure_hard_sl_attached(
             )
         else:
             sl_error = str(getattr(bot.execution, "last_hard_sl_error", "") or "")
+        if fallback is not None:
+            kept = fallback["stop"]
+
+            def _record_fallback():
+                trade["sl_exchange_order_id"] = kept.get("id")
+                kept_client_id = _order_client_id(kept)
+                if kept_client_id:
+                    trade["sl_client_order_id"] = kept_client_id
+                kept_level = adoption_stop_trigger(kept)
+                if kept_level is not None:
+                    trade["sl"] = kept_level
+                trade["hard_sl_attach_fail_count"] = 0
+                trade["status"] = "OPEN"
+
+            bot.log(
+                f"⚠️ Reemplazo de HARD SL rechazado en {symbol} ({sl_error[:120]}); "
+                f"se conserva el stop verificado {kept.get('id')}."
+            )
+            if _persist_live_trade(
+                bot,
+                live_key,
+                symbol,
+                trade,
+                _record_fallback,
+                "el SL existente verificado",
+                require_open=guard is not None,
+            ):
+                fallback["retained"] = True
+            return False
         if _is_immediate_trigger_rejection(sl_error):
             _emergency_market_close_unprotected(bot, symbol, trade, amount, sl_error)
             return True
@@ -757,7 +801,9 @@ def _manage_partial_fill_trade(bot, symbol: str, trade: dict, info: dict):
             )
 
 
-def _classify_adopted_stops(bot, symbol: str, trade: dict, info: dict, guard=None):
+def _classify_adopted_stops(
+    bot, symbol: str, trade: dict, info: dict, guard=None, plan=None
+):
     """Classify existing stops for an adoption by TRIGGER LEVEL (S2).
 
     Mirrors bootstrap reconciliation through the shared classifier: an existing
@@ -796,11 +842,18 @@ def _classify_adopted_stops(bot, symbol: str, trade: dict, info: dict, guard=Non
         float(trade.get("sl") or 0.0),
         _price_tick(bot, symbol),
         float(info.get("amount") or trade.get("amount") or 0.0),
+        plan=plan,
     )
 
 
 def _adopt_retained_hard_sl(
-    bot, trade_key: str, symbol: str, trade: dict, retained: dict, guard=None
+    bot,
+    trade_key: str,
+    symbol: str,
+    trade: dict,
+    retained: dict,
+    guard=None,
+    over_budget: bool = True,
 ) -> bool:
     """Adopt an existing stop that already covers the budget by trigger level.
 
@@ -818,6 +871,13 @@ def _adopt_retained_hard_sl(
             trade["sl_client_order_id"] = retained_client_id
         trade["hard_sl_attach_fail_count"] = 0
         trade["status"] = "OPEN"
+        retained_level = adoption_stop_trigger(retained)
+        if over_budget and retained_level is not None:
+            # Record the real protection, not an unplaceable budget target.
+            trade["sl"] = retained_level
+        elif not over_budget:
+            # The retained stop is the real protection and fits the budget.
+            trade.pop("adoption_risk_budget_exceeded", None)
 
     if not _persist_live_trade(
         bot,
@@ -921,7 +981,7 @@ def _adopt_trade_protection(
     owned_stop_id = ""
     if plan is not None:
         classification = _classify_adopted_stops(
-            bot, symbol, trade, info, guard=_window
+            bot, symbol, trade, info, guard=_window, plan=plan
         )
         if classification is _ADOPTION_WINDOW_CLOSED:
             return
@@ -931,19 +991,57 @@ def _adopt_trade_protection(
                 owned_stop_id = str(superseded[0].get("id") or "")
                 if owned_stop_id:
                     trade["sl_exchange_order_id"] = owned_stop_id
+    adopted_side = str(trade.get("side") or "")
+    adopted_entry = float(trade.get("entry") or 0.0)
+    adopted_amount = float(trade.get("amount") or 0.0)
+
+    def _judge(stop) -> bool:
+        # Over budget is judged on the stop that actually protects (S3): a
+        # retained (even profitable) stop on its own trigger, else the plan.
+        return adoption_over_budget(
+            plan,
+            stop,
+            side=adopted_side,
+            entry=adopted_entry,
+            amount=adopted_amount,
+        )
+
+    over_budget = _judge(retained)
     if retained is not None:
         if not _adopt_retained_hard_sl(
-            bot, trade_key, symbol, trade, retained, guard=_window
+            bot,
+            trade_key,
+            symbol,
+            trade,
+            retained,
+            guard=_window,
+            over_budget=over_budget,
         ):
             return
     else:
+        # A rejected replacement must not discard a verified full-coverage stop.
+        verified = (
+            most_protective_verified_stop(superseded, adopted_side, adopted_amount)
+            if plan is not None
+            else None
+        )
+        fallback = {"stop": verified} if verified is not None else None
         _ensure_hard_sl_attached(
-            bot, symbol, trade, info, guard=_window, trade_key=trade_key
+            bot,
+            symbol,
+            trade,
+            info,
+            guard=_window,
+            trade_key=trade_key,
+            fallback=fallback,
         )
         _cancel_superseded_stops_after_replacement(
             bot, symbol, trade, superseded, owned_stop_id, guard=_window
         )
-    if plan is None or not plan.get("over_budget"):
+        if fallback is not None and fallback.get("retained"):
+            retained = verified
+            over_budget = _judge(retained)
+    if not over_budget:
         return
     # Report the over-budget adoption even after a fail-safe close: the event
     # documents the budget context, not only the surviving protection. A trade
@@ -962,11 +1060,12 @@ def _adopt_trade_protection(
         adoption_risk_budget_details(
             plan,
             symbol=symbol,
-            side=str(trade.get("side") or ""),
-            entry=float(trade.get("entry") or 0.0),
-            amount=float(trade.get("amount") or 0.0),
+            side=adopted_side,
+            entry=adopted_entry,
+            amount=adopted_amount,
             protection_verified=protection_verified,
             source="wallet_sync",
+            retained_trigger=adoption_stop_trigger(retained),
         ),
         append_event_fn=append_execution_event,
     )
@@ -1026,6 +1125,8 @@ def sync_wallet(bot):
                         "amount": abs(amount),
                         "entry": float(pos.get("entryPrice") or 0),
                         "pnl": float(pos.get("unrealizedPnl") or 0),
+                        # Already in the payload: no extra network call here.
+                        "mark": reference_price_from_position(pos),
                     }
                 )
                 sides_by_symbol.setdefault(symbol, set()).add(side)
@@ -1049,6 +1150,7 @@ def sync_wallet(bot):
                 "side": side,
                 "entry": info["entry"],
                 "pnl": info["pnl"],
+                "mark": info["mark"],
             }
 
         # LOG DE DIAGNÓSTICO: Ver qué detecta Binance
@@ -1201,6 +1303,7 @@ def sync_wallet(bot):
                     balance=float(getattr(bot, "balance", 0.0) or 0.0),
                     risk_fraction=getattr(Config, "RISK_PER_TRADE_PCT", 0.0),
                     price_tick=_price_tick(bot, symbol),
+                    reference_price=info.get("mark"),
                 )
                 if risk_plan is not None:
                     sl = risk_plan["target_stop"]

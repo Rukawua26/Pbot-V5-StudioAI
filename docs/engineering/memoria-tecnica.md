@@ -125,6 +125,17 @@ mutacion (estado e identidades) y el `save` van en UN solo `bot.lock` con `bot.d
 anidado (`_persist_live_trade`, `_save_post_place_sl_if_window_open`); mutar antes de
 comprobar pisa el estado de un cierre y guardar solo bajo `db_lock` resucita la fila borrada.
 - El presupuesto acota riesgo nominal en el stop, no perdidas realizadas ante gaps.
+- El objetivo de adopcion (`plan_adoption_stop`) es siempre positivo, esta en la rejilla de
+tick y se evalua con perdida direccional (nunca `abs`); un objetivo del lado equivocado del
+precio de referencia (cruzado) no cumple presupuesto: se conserva el mejor stop verificado de
+cobertura total (`classify_adoption_stops(plan=...)`) y HALT. El exceso se juzga sobre el
+trigger realmente retenido (`adoption_over_budget`); referencia desconocida => `crossed=None`,
+nunca asumida como no cruzada.
+- Un reemplazo rechazado o sin ACK valido (incluido `-2021`, tambien con referencia: markPrice no
+es el last que usa el exchange) nunca descarta un stop existente verificado de cobertura total:
+se registra como proteccion (id y su trigger real como `sl`), HALT con
+`ADOPTION_RISK_BUDGET_EXCEEDED`, sin cierre de emergencia ni cancelacion
+(`most_protective_verified_stop`); sin stop verificado el fail-safe no cambia.
 - PAPER/SHADOW no adoptan posiciones: `sync_wallet` sale temprano en PAPER y la reconciliacion
 bootstrap exige un adapter real-capable.
 

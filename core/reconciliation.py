@@ -144,6 +144,10 @@ def _bool_close_position(order: dict) -> bool:
     return str(raw).lower() in {"true", "1", "yes"}
 
 
+# Bound for a long budget stop that would sit at or below zero (pre-budget 5%).
+_NONPOSITIVE_STOP_FALLBACK_FRACTION = 0.05
+
+
 def classify_adoption_stops(
     open_orders_by_symbol: dict,
     symbol: str,
@@ -151,6 +155,7 @@ def classify_adoption_stops(
     expected_stop_price: float,
     price_tick: float = 0.0,
     position_amount: float = 0.0,
+    plan: dict | None = None,
 ) -> tuple:
     """Split existing stops into ``(retained, superseded)`` for an adoption.
 
@@ -163,6 +168,12 @@ def classify_adoption_stops(
     manually placed exchange stop always carries its own clientOrderId, so an
     identity check would misclassify a stronger external stop. Shared by both
     adoption paths (wallet sync and bootstrap) so they cannot disagree.
+
+    When the budget target is known to be crossed the target cannot be placed,
+    so replacing a stop with it would only fail. Then
+    the most protective independently verified full-coverage stop is retained
+    instead (S3): nothing is moved outward and nothing is cancelled; the caller
+    judges that retained stop against the budget and HALTs for manual review.
     """
     expected_side = "SELL" if str(side).upper() == "BUY" else "BUY"
     from core.execution_safety import hard_sl_protective_order, hard_sl_trigger_adequate
@@ -189,7 +200,91 @@ def classify_adoption_stops(
             retained = order
             continue
         superseded.append(order)
+    if retained is None and plan is not None and plan.get("crossed") is True:
+        retained = most_protective_verified_stop(superseded, side, position_amount)
+        if retained is not None:
+            superseded = []
     return retained, superseded
+
+
+def most_protective_verified_stop(orders, side: str, position_amount: float):
+    """Tightest full-coverage stop whose trigger level is readable, else None."""
+    is_buy = str(side).upper() == "BUY"
+    best = None
+    best_trigger = None
+    for order in orders:
+        trigger = adoption_stop_trigger(order)
+        if trigger is None or not _orphan_stop_covers(order, position_amount):
+            continue
+        if (
+            best is None
+            or best_trigger is None
+            or (trigger > best_trigger if is_buy else trigger < best_trigger)
+        ):
+            best, best_trigger = order, trigger
+    return best
+
+
+def adoption_stop_trigger(order) -> float | None:
+    """Readable trigger price of an existing stop, else None (never invented)."""
+    if not isinstance(order, dict):
+        return None
+    info = order.get("info")
+    sources = (order, info if isinstance(info, dict) else {})
+    raw = [
+        src.get(field)
+        for src in sources
+        for field in ("triggerPrice", "stopPrice")
+        if src.get(field) is not None
+    ]
+    values = [_positive_number(value) for value in raw]
+    if not values or any(value is None for value in values):
+        return None
+    triggers = [value for value in values if value is not None]
+    return triggers[0] if max(triggers) == min(triggers) else None
+
+
+def _positive_number(value) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) and number > 0 else None
+
+
+def reference_price_from_position(position) -> float | None:
+    """Mark price already present in a fetched position payload, else None."""
+    if not isinstance(position, dict):
+        return None
+    info = position.get("info")
+    info = info if isinstance(info, dict) else {}
+    return _positive_number(position.get("markPrice") or info.get("markPrice"))
+
+
+def _snap_to_tick(price: float, tick: float, *, up: bool) -> float:
+    """Nearest attainable grid price at or beyond ``price`` (float-noise tolerant)."""
+    if tick <= 0:
+        return price
+    ratio = price / tick
+    nearest = round(ratio)
+    if abs(ratio - nearest) <= 1e-9 * max(1.0, abs(ratio)):
+        return round(nearest * tick, 12)
+    return round((math.ceil(ratio) if up else math.floor(ratio)) * tick, 12)
+
+
+def _tightest_placeable(reference: float, tick: float, is_buy: bool) -> float:
+    """Closest grid trigger strictly on the protective side of the reference."""
+    if tick <= 0:
+        return reference
+    ratio = reference / tick
+    nearest = round(ratio)
+    if abs(ratio - nearest) <= 1e-9 * max(1.0, abs(ratio)):
+        steps = nearest - 1 if is_buy else nearest + 1
+    else:
+        steps = math.floor(ratio) if is_buy else math.ceil(ratio)
+    return round(steps * tick, 12)
 
 
 def _orphan_stop_covers(order: dict, position_amount: float) -> bool:
@@ -213,6 +308,7 @@ def plan_adoption_stop(
     risk_fraction: float,
     price_tick: float,
     preferred_stop: float | None = None,
+    reference_price: float | None = None,
 ) -> dict | None:
     """Budget-derived protective stop for an externally adopted REAL position.
 
@@ -222,12 +318,21 @@ def plan_adoption_stop(
 
     Returns ``None`` when the inputs cannot be bounded (missing/non-finite
     entry, size, balance or risk fraction): the caller then keeps the existing
-    emergency fail-safe. Otherwise the returned ``target_stop`` is the tightest
-    stop needed to keep ``amount * |entry - stop|`` inside the budget, never
-    tighter than one price tick and never looser than ``preferred_stop`` when
-    that one is more protective. ``over_budget`` means even the tightest stop
-    the exchange allows risks more than the budget: protection can be kept, but
-    the position cannot be made compliant (manual resolution required).
+    emergency fail-safe. Otherwise ``target_stop`` is always positive, on the
+    tick grid and inside the budget (directional loss, so a stop beyond the
+    entry on the profit side costs nothing), never looser than ``preferred_stop``
+    when that one is more protective and placeable.
+
+    ``reference_price`` is the current trigger-reference price the caller
+    already holds. With it, a target on the wrong side of the market (a sell
+    stop at/above, or a buy stop at/below, the price) is ``crossed``: it cannot
+    be placed, so it is never "within budget" (``over_budget``) and
+    ``achievable_stop`` is the tightest grid trigger the market still allows.
+    Without it ``crossed`` is ``None`` (unknown, never assumed False) and the
+    legacy loss-side floor of one tick from entry applies. ``over_budget``
+    means protection can be kept but the position cannot be made compliant
+    (manual resolution required); callers judge a retained stop on its own
+    trigger via ``adoption_over_budget``.
     """
     numbers = {}
     for name, raw in (
@@ -265,38 +370,89 @@ def plan_adoption_stop(
         return None
     entry_price = numbers["entry"]
     tick = numbers["price_tick"]
-    direction = -1.0 if side_key == "BUY" else 1.0
+    is_buy = side_key == "BUY"
+    direction = -1.0 if is_buy else 1.0
     budget_distance = budget_usd / numbers["amount"]
-    tightest_distance = tick if tick > 0 else budget_distance
-    # A zero tick means unknown metadata: keep the budget stop unfloored
-    # (strict comparison) instead of inventing an exchange granularity.
-    over_budget = tick > 0 and budget_distance < tick * (1.0 - 1e-9)
-    target_distance = tightest_distance if over_budget else budget_distance
-    if preferred_stop is not None and not isinstance(preferred_stop, bool):
-        try:
-            preferred = float(preferred_stop)
-        except (TypeError, ValueError):
-            preferred = None
-        if preferred is not None and math.isfinite(preferred) and preferred > 0:
-            preferred_distance = abs(preferred - entry_price)
-            on_loss_side = (
-                preferred < entry_price
-                if side_key == "BUY"
-                else preferred > entry_price
+    # A long budget stop at or below zero is no stop at all: bound it to the
+    # pre-budget 5% stop (the budget cannot bind such a position anyway).
+    budget_level = entry_price + direction * budget_distance
+    if budget_level <= 0:
+        budget_level = entry_price * (1.0 - _NONPOSITIVE_STOP_FALLBACK_FRACTION)
+    level = _snap_to_tick(budget_level, tick, up=is_buy)
+    reference = _positive_number(reference_price)
+
+    def _beyond_reference(price: float) -> bool:
+        return reference is not None and (
+            price >= reference if is_buy else price <= reference
+        )
+
+    def _tighter(candidate: float, other: float) -> bool:
+        return candidate > other if is_buy else candidate < other
+
+    crossed: bool | None = None
+    # A zero tick means unknown metadata: no loss-side floor and no snapping.
+    floor_level = entry_price + direction * tick if tick > 0 else None
+    if reference is not None:
+        crossed = _beyond_reference(level)
+        over_budget = crossed
+        achievable = _tightest_placeable(reference, tick, is_buy)
+    else:
+        over_budget = tick > 0 and budget_distance < tick * (1.0 - 1e-9)
+        achievable = floor_level if floor_level is not None else level
+        if floor_level is not None:
+            level = min(level, floor_level) if is_buy else max(level, floor_level)
+    preferred = _positive_number(preferred_stop)
+    if preferred is not None and not crossed:
+        on_loss_side = preferred < entry_price if is_buy else preferred > entry_price
+        candidate = _snap_to_tick(preferred, tick, up=is_buy)
+        if floor_level is not None and reference is None:
+            candidate = (
+                min(candidate, floor_level) if is_buy else max(candidate, floor_level)
             )
-            if on_loss_side and 0 < preferred_distance < target_distance:
-                target_distance = preferred_distance
-    if tick > 0 and target_distance < tick:
-        target_distance = tick
+        if (
+            on_loss_side
+            and _tighter(candidate, level)
+            and not _beyond_reference(candidate)
+        ):
+            level = candidate
+    loss_usd = numbers["amount"] * (
+        (entry_price - level) if is_buy else (level - entry_price)
+    )
     return {
         "budget_usd": budget_usd,
         "budget_distance": budget_distance,
-        "required_stop": entry_price + direction * budget_distance,
-        "achievable_stop": entry_price + direction * tightest_distance,
-        "target_stop": entry_price + direction * target_distance,
-        "nominal_risk_usd": numbers["amount"] * target_distance,
-        "over_budget": over_budget,
+        "required_stop": budget_level,
+        "achievable_stop": achievable,
+        "target_stop": level,
+        # Rounded: the grid subtraction carries ~1e-12 float noise.
+        "nominal_risk_usd": round(max(loss_usd, 0.0), 9),
+        "over_budget": bool(over_budget),
+        "crossed": crossed,
+        "reference_price": reference,
     }
+
+
+def adoption_over_budget(
+    plan: dict | None, retained, *, side: str, entry: float, amount: float
+) -> bool:
+    """Whether the adoption must HALT as over budget, judged on real protection.
+
+    A retained stop is assessed on its OWN trigger with the directional nominal
+    loss (a profitable trailing stop costs nothing, never ``abs``); an unreadable
+    trigger cannot claim compliance. Without a retained stop the plan's verdict
+    (crossed or unattainable target) applies to the stop about to be placed.
+    """
+    if plan is None:
+        return False
+    if retained is None:
+        return bool(plan.get("over_budget"))
+    trigger = adoption_stop_trigger(retained)
+    if trigger is None:
+        return True
+    distance = (
+        float(entry) - trigger if str(side).upper() == "BUY" else trigger - float(entry)
+    )
+    return float(amount) * distance > plan["budget_usd"] * (1.0 + 1e-9)
 
 
 def adoption_risk_budget_details(
@@ -308,8 +464,22 @@ def adoption_risk_budget_details(
     amount: float,
     protection_verified: bool,
     source: str,
+    retained_trigger: float | None = None,
 ) -> dict:
     """Structured details for the distinct over-budget adoption event."""
+    nominal_risk = plan["nominal_risk_usd"]
+    # Which stop the figure describes: the retained one, or the planned target
+    # (which may be unplaceable when no stop could be retained).
+    basis = "planned_target"
+    if retained_trigger is not None:
+        basis = "retained_stop"
+        # The retained stop is the real protection: report ITS directional risk.
+        distance = (
+            float(entry) - retained_trigger
+            if str(side).upper() == "BUY"
+            else retained_trigger - float(entry)
+        )
+        nominal_risk = max(float(amount) * distance, 0.0)
     return {
         "symbol": str(symbol),
         "side": str(side or "").upper(),
@@ -318,8 +488,12 @@ def adoption_risk_budget_details(
         "required_stop": plan["required_stop"],
         "achievable_stop": plan["achievable_stop"],
         "budget_usd": plan["budget_usd"],
-        "nominal_risk_usd": plan["nominal_risk_usd"],
+        "nominal_risk_usd": nominal_risk,
         "protection_verified": bool(protection_verified),
+        "crossed": plan.get("crossed"),
+        "reference_price": plan.get("reference_price"),
+        "retained_trigger": retained_trigger,
+        "nominal_risk_basis": basis,
         "source": str(source),
     }
 
@@ -626,6 +800,7 @@ def reconcile_bootstrap_state(bot):
                     "side": side,
                     "entry": float(pos.get("entryPrice") or 0),
                     "amount": abs(amount),
+                    "mark": reference_price_from_position(pos),
                 }
             )
             sides_by_symbol.setdefault(symbol, set()).add(side)
@@ -652,6 +827,7 @@ def reconcile_bootstrap_state(bot):
                 "side": side,
                 "entry": pos["entry"],
                 "amount": pos["amount"],
+                "mark": pos["mark"],
                 "trade_key": trade_key,
             }
 
@@ -734,6 +910,9 @@ def reconcile_bootstrap_state(bot):
                 risk_fraction=getattr(Config, "RISK_PER_TRADE_PCT", 0.0),
                 price_tick=price_tick,
                 preferred_stop=legacy_sl,
+                # The ticker is the trigger-reference price (STOP_MARKET uses the
+                # last price); the position's mark price is only the fallback.
+                reference_price=market_price if market_price > 0 else info.get("mark"),
             )
             # Unbounded inputs keep the legacy fail-safe stop (S3).
             sl = risk_plan["target_stop"] if risk_plan is not None else legacy_sl
@@ -770,8 +949,6 @@ def reconcile_bootstrap_state(bot):
             )
             adopted_trade["entry_client_order_id"] = entry_coid
             adopted_trade["sl_client_order_id"] = sl_coid
-            if risk_plan is not None and risk_plan["over_budget"]:
-                adopted_trade["adoption_risk_budget_exceeded"] = True
             retained_stop, superseded_stops = classify_adoption_stops(
                 open_orders_by_symbol,
                 symbol,
@@ -779,20 +956,45 @@ def reconcile_bootstrap_state(bot):
                 sl,
                 price_tick,
                 float(amount),
+                plan=risk_plan,
             )
-            if retained_stop:
-                # Existing verifiable protection is at least as protective as the
-                # budget target: retain it instead of replacing it.
-                adopted_trade["sl_exchange_order_id"] = retained_stop.get("id")
+            # Over budget is judged on the stop that actually protects (S3).
+            over_budget = adoption_over_budget(
+                risk_plan,
+                retained_stop,
+                side=info["side"],
+                entry=entry_price,
+                amount=amount,
+            )
+            if over_budget:
+                adopted_trade["adoption_risk_budget_exceeded"] = True
+
+            def _retain_existing_stop(stop, adopted_trade=adopted_trade):
+                """Record an existing verified stop as THE protection (S3)."""
+                stop_over = adoption_over_budget(
+                    risk_plan,
+                    stop,
+                    side=info["side"],
+                    entry=entry_price,
+                    amount=amount,
+                )
+                adopted_trade["sl_exchange_order_id"] = stop.get("id")
+                level = adoption_stop_trigger(stop)
+                if level is not None:
+                    # Record the real protection, never a target that is not
+                    # on the exchange: wallet section A and the guardian both
+                    # compare `sl` against the stop that actually exists.
+                    adopted_trade["sl"] = level
                 adopted_trade["sl_client_order_id"] = (
-                    _extract_client_order_id(retained_stop) or sl_coid
+                    _extract_client_order_id(stop)
+                    or adopted_trade["sl_client_order_id"]
                 )
                 adopted_trade["status"] = "OPEN"
                 with bot.lock:
                     bot.active_trades[trade_key] = adopted_trade
                 with bot.db_lock:
                     bot.brain.save_active_trade_state(trade_key, adopted_trade)
-                if risk_plan is not None and risk_plan["over_budget"]:
+                if stop_over:
                     halt_adoption_risk_budget(
                         bot,
                         symbol,
@@ -804,10 +1006,26 @@ def reconcile_bootstrap_state(bot):
                             amount=amount,
                             protection_verified=True,
                             source="bootstrap_reconciliation",
+                            retained_trigger=adoption_stop_trigger(stop),
                         ),
                     )
+
+            if retained_stop:
+                # Existing verifiable protection is at least as protective as the
+                # budget target: retain it instead of replacing it.
+                _retain_existing_stop(retained_stop)
                 adopted += 1
                 continue
+            # A rejected or unverified replacement must never discard an
+            # independently verified full-coverage stop that is still in the book.
+            fallback_stop = (
+                most_protective_verified_stop(
+                    superseded_stops, info["side"], float(amount)
+                )
+                if risk_plan is not None
+                else None
+            )
+            keep_fallback = False
             if superseded_stops:
                 bot.log(
                     f"🔧 HARD_SL_REPLACE {symbol}: "
@@ -851,6 +1069,13 @@ def reconcile_bootstrap_state(bot):
                     cancel_superseded_adoption_stops(
                         bot, symbol, superseded_stops, sl_order.get("id")
                     )
+                elif fallback_stop is not None:
+                    keep_fallback = True
+                    bot.log(
+                        f"⚠️ Reemplazo de SL rechazado para {symbol} "
+                        f"({(sl_ack_reason or 'sin ACK')[:120]}); se conserva el stop "
+                        "verificado existente."
+                    )
                 else:
                     bot.is_paused = True
                     bot.integrity_lock_active = True
@@ -884,21 +1109,28 @@ def reconcile_bootstrap_state(bot):
                     )
             except Exception as e:
                 bot.log(f"⚠️ No se pudo adjuntar SL para huérfana {symbol}: {e}")
-                bot.is_paused = True
-                bot.integrity_lock_active = True
-                setattr(bot, "halt_system_active", True)
-                adopted_trade["status"] = "ADOPTED_UNPROTECTED"
-                with bot.lock:
-                    bot.active_trades[trade_key] = adopted_trade
-                with bot.db_lock:
-                    bot.brain.save_active_trade_state(trade_key, adopted_trade)
-                    bot.brain.save_error_snapshot(
-                        symbol,
-                        "ORPHAN_HARD_SL_ATTACH_EXCEPTION",
-                        {"error": str(e)[:220], "sl": sl, "amount": amount},
-                    )
+                if fallback_stop is not None:
+                    keep_fallback = True
+                else:
+                    bot.is_paused = True
+                    bot.integrity_lock_active = True
+                    setattr(bot, "halt_system_active", True)
+                    adopted_trade["status"] = "ADOPTED_UNPROTECTED"
+                    with bot.lock:
+                        bot.active_trades[trade_key] = adopted_trade
+                    with bot.db_lock:
+                        bot.brain.save_active_trade_state(trade_key, adopted_trade)
+                        bot.brain.save_error_snapshot(
+                            symbol,
+                            "ORPHAN_HARD_SL_ATTACH_EXCEPTION",
+                            {"error": str(e)[:220], "sl": sl, "amount": amount},
+                        )
 
-            if risk_plan is not None and risk_plan["over_budget"]:
+            if keep_fallback and fallback_stop is not None:
+                _retain_existing_stop(fallback_stop)
+                adopted += 1
+                continue
+            if over_budget:
                 halt_adoption_risk_budget(
                     bot,
                     symbol,
