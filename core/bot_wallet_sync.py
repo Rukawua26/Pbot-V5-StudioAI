@@ -311,6 +311,38 @@ def _save_post_place_sl_if_window_open(
     return True
 
 
+def _persist_live_trade(
+    bot,
+    trade_key: str,
+    symbol: str,
+    trade: dict,
+    mutate,
+    what: str,
+    require_open: bool = False,
+) -> bool:
+    """Check the live record, mutate it and save it in ONE ascending lock pair.
+
+    Same pattern as ``_save_post_place_sl_if_window_open``: the identity (and,
+    for the adoption window, OPEN) check, the mutation and the save share a
+    single ``bot.lock`` acquisition with ``bot.db_lock`` nested inside it, and
+    no network call runs in either lock. ``mutate`` runs only after the check,
+    so a status already moved by a close is never overwritten, and a pop that
+    lands before the check skips the write instead of re-saving the deleted row
+    as OPEN.
+    """
+    with bot.lock:
+        if not _adoption_window_open(bot, trade_key, trade, require_open=require_open):
+            bot.log(
+                f"↩️ {symbol}: trade cerrado antes de guardar {what}; "
+                "no se re-escribe el registro."
+            )
+            return False
+        mutate()
+        with bot.db_lock:
+            bot.brain.save_active_trade_state(trade_key, trade)
+    return True
+
+
 def _ensure_hard_sl_attached(
     bot, symbol: str, trade: dict, info: dict, guard=None, trade_key=None
 ):
@@ -328,6 +360,7 @@ def _ensure_hard_sl_attached(
 
     if trade.get("is_shadow") or Config.PAPER_MODE:
         return False
+    live_key = str(trade_key or trade.get("trade_key") or symbol)
     stale_id = ""
     stale_in_book = False
     pending_coid = str(trade.get("sl_repair_pending_client_order_id") or "")
@@ -366,11 +399,20 @@ def _ensure_hard_sl_attached(
             if not _window("antes de reservar el clientOrderId de reparación"):
                 return False
             pending_coid = _repair_sl_client_order_id(seed, repair_count)
-            trade["sl_repair_pending_client_order_id"] = pending_coid
-            with bot.db_lock:
-                bot.brain.save_active_trade_state(
-                    str(trade.get("trade_key") or symbol), trade
-                )
+
+            def _reserve_repair_coid():
+                trade["sl_repair_pending_client_order_id"] = pending_coid
+
+            if not _persist_live_trade(
+                bot,
+                live_key,
+                symbol,
+                trade,
+                _reserve_repair_coid,
+                "la reserva del clientOrderId de reparación",
+                require_open=guard is not None,
+            ):
+                return False
         bot.log(
             f"🔧 HARD_SL_REPAIR {symbol}: SL previo {stale_id or 'N/A'} no cubre; "
             "intentando colocar uno nuevo."
@@ -396,19 +438,30 @@ def _ensure_hard_sl_attached(
     if existing_sl:
         if not _window("antes de adoptar el SL existente"):
             return False
+
+        def _record_existing_sl():
+            trade["sl_exchange_order_id"] = existing_sl.get("id")
+            if pending_coid:
+                trade["sl_client_order_id"] = pending_coid
+                trade["sl_repair_count"] = int(trade.get("sl_repair_count") or 0) + 1
+                trade.pop("sl_repair_pending_client_order_id", None)
+            trade["hard_sl_attach_fail_count"] = 0
+            trade["status"] = "OPEN"
+
+        # Persist first (atomic with the live-record check); the superseded stop
+        # is cancelled only for a trade that is still live, like the post-place path.
+        if not _persist_live_trade(
+            bot,
+            live_key,
+            symbol,
+            trade,
+            _record_existing_sl,
+            "el SL existente",
+            require_open=guard is not None,
+        ):
+            return False
         if stale_in_book:
             _cancel_stale_sl(bot, symbol, stale_id, existing_sl.get("id"))
-        trade["sl_exchange_order_id"] = existing_sl.get("id")
-        if pending_coid:
-            trade["sl_client_order_id"] = pending_coid
-            trade["sl_repair_count"] = int(trade.get("sl_repair_count") or 0) + 1
-            trade.pop("sl_repair_pending_client_order_id", None)
-        trade["hard_sl_attach_fail_count"] = 0
-        trade["status"] = "OPEN"
-        with bot.db_lock:
-            bot.brain.save_active_trade_state(
-                str(trade.get("trade_key") or symbol), trade
-            )
         bot.log(f"🛡️ SL existente detectado para {symbol}: {existing_sl.get('id')}")
         return False
 
@@ -755,16 +808,27 @@ def _adopt_retained_hard_sl(
     stays in the book, and its exchange/client identity is recorded so later
     syncs recognise it as this trade's HARD SL.
     """
-    trade["sl_exchange_order_id"] = retained.get("id")
-    retained_client_id = _order_client_id(retained)
-    if retained_client_id:
-        trade["sl_client_order_id"] = retained_client_id
-    trade["hard_sl_attach_fail_count"] = 0
-    trade["status"] = "OPEN"
     if guard is not None and not guard("antes de guardar el SL externo retenido"):
         return False
-    with bot.db_lock:
-        bot.brain.save_active_trade_state(trade_key, trade)
+
+    def _record_retained():
+        trade["sl_exchange_order_id"] = retained.get("id")
+        retained_client_id = _order_client_id(retained)
+        if retained_client_id:
+            trade["sl_client_order_id"] = retained_client_id
+        trade["hard_sl_attach_fail_count"] = 0
+        trade["status"] = "OPEN"
+
+    if not _persist_live_trade(
+        bot,
+        trade_key,
+        symbol,
+        trade,
+        _record_retained,
+        "el SL externo retenido",
+        require_open=True,
+    ):
+        return False
     bot.log(
         f"🛡️ SL externo verificado para {symbol}: {retained.get('id')} (se conserva)"
     )

@@ -125,7 +125,8 @@ Keep each behavior in its own tested and independently verified work-unit commit
   `core/bot_wallet_sync.py`) + independent verifier + native review per commit, commit: pending -
   OPEN. Close the seven corroborated findings of native review `review-1fe29cf2ee213de2` on
   `70b1591` (L26), each with RED first:
-  - T5a: retained-stop and repair-reservation writes are atomic with the live-record check
+  - T5a (IMPLEMENTED, L27; local gates green, independent verification + native review + commit
+    pending): retained-stop and repair-reservation writes are atomic with the live-record check
     (`R1-retained-stop-save-race`, `R3-retained-save-race`): identity/OPEN check, mutation and save
     inside one `bot.lock` with `bot.db_lock` nested, status checked before overwrite, no network
     inside either lock.
@@ -140,6 +141,30 @@ Keep each behavior in its own tested and independently verified work-unit commit
   Risk: item 2 (REAL protection guards), item 4 (adoption/close races).
 
 ## Log
+- L27: T5a (S2/S3/S5/S6/S9) retained-stop / repair-reservation / existing-stop saves made
+  atomic with the live-record check. Root cause (`core/bot_wallet_sync.py`):
+  `_adopt_retained_hard_sl` set sl ids and `status="OPEN"` BEFORE its guard (so a status moved by a
+  close was overwritten and then passed the OPEN check) and saved under `bot.db_lock` alone; the
+  pending repair client-id reservation and the existing-stop branch of `_ensure_hard_sl_attached`
+  also mutated and saved under `db_lock` alone, after the stale-stop cancel. A `close_trade`
+  completing between guard and save re-wrote the deleted row as OPEN (L24 class). Fix: new
+  `_persist_live_trade(bot, key, symbol, trade, mutate, what, require_open)` mirrors
+  `_save_post_place_sl_if_window_open`: identity/OPEN check (`_adoption_window_open`), mutation
+  and save in ONE `bot.lock` with `bot.db_lock` nested, mutation only after the check, no network
+  in either lock. Retained: `require_open=True`; reservation and existing-stop:
+  `require_open=guard is not None` (section A keeps persisting from `HARD_SL_UNPROTECTED`); a
+  skipped reservation/adoption returns False (no placement). The existing-stop branch now
+  persists BEFORE `_cancel_stale_sl` (replacement is already in the book; the stale cancel only
+  runs for a live trade). Client ids unchanged (`_repair_sl_client_order_id`, same seed/count).
+  RED (core restored from HEAD, `tests.test_adoption_guard_boundaries`, RC1, 7 failures of 10, the
+  5 old tests pass): close after guard left `[save, delete, save]` (retained, reservation) and
+  `[save, save, delete, cancel weak, save]` (existing stop); status moved to CLOSING_INITIATED
+  before/after the retained guard produced a 2nd save; saves held `['db_lock']` only instead of
+  `['lock','db_lock']`. GREEN: 10/10 RC0 (5 new tests incl. lock-order/no-network tracker).
+  Checks: 5 suites (guard_boundaries, risk_budget, reconciliation, wallet_sync_sl_recovery,
+  shadow_wallet_runtime) 123 tests RC0; ruff check RC0; ruff format --check RC0 (304 files); mypy
+  RC0 (139); check_no_silent_pass OK. PAPER/SHADOW untouched (`_ensure_hard_sl_attached` exits
+  early). Rule added to `docs/engineering/memoria-tecnica.md`. T5b/T5c, full suite, commit pending.
 - L26: Native review `review-1fe29cf2ee213de2` of T2 commit `70b1591` (base `82b9806`, worktree
   `/tmp/pbot-review-t2`) returned correction_required with seven corroborated blocking findings:
   R1-retained-stop-save-race, R3-retained-save-race, R3-crossed-budget-stop,

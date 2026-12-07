@@ -120,6 +120,10 @@ no convierte un stop mas protector en reemplazable.
 escritura, no una vez al inicio: el snapshot no es autoridad de estado y el cierre puede
 llegar durante cualquier lectura previa a una escritura. Si el trade desaparecio, cambio de
 objeto o dejo de estar `OPEN`, no colocar, no cancelar y no guardar.
+- Un guard fuera del lock no basta para guardar: la comprobacion de identidad/`OPEN`, la
+mutacion (estado e identidades) y el `save` van en UN solo `bot.lock` con `bot.db_lock`
+anidado (`_persist_live_trade`, `_save_post_place_sl_if_window_open`); mutar antes de
+comprobar pisa el estado de un cierre y guardar solo bajo `db_lock` resucita la fila borrada.
 - El presupuesto acota riesgo nominal en el stop, no perdidas realizadas ante gaps.
 - PAPER/SHADOW no adoptan posiciones: `sync_wallet` sale temprano en PAPER y la reconciliacion
 bootstrap exige un adapter real-capable.
