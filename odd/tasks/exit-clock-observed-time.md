@@ -185,3 +185,19 @@ el decaimiento cuente solo el tiempo realmente monitoreado y registra el hueco.
   Tests: 8 nuevos en `tests/test_guardian_recovery_gap_clock.py` (5 con RED) y 1 en
   `tests/test_trade_exit_recovery_gap.py` (RED con 3 subtests). Ningun test existente se
   debilito ni cambio de semantica.
+- L11: T8, correccion nativa unica del hallazgo critico `R3-failed-save-retry-stalls`
+  (corroborado). Causa: tras una escritura fallida el marcador `last_guardian_check_persisted_at`
+  (correctamente) no avanza, asi que `_observation_persist_due` seguia vencido y el guardian
+  reintentaba el `save` sincronico en cada tick bajo `db_lock`, retrasando los chequeos de
+  proteccion. Regla: calendario de reintento aparte, en memoria (`_OBSERVATION_PERSIST_RETRY_AT`,
+  por trade), sobre el reloj del tick (`now_dt`, no pared ni monotono, para que el test lo
+  controle sin sleeps), con la cadencia existente `OBSERVATION_PERSIST_MINUTES`; se limpia con
+  la primera escritura confirmada. El marcador exitoso no cambia ante fallo; la observacion
+  (`last_guardian_check`) y el hueco siguen avanzando en cada tick; el fallo por `False` y
+  por excepcion pasan ambos por el calendario. Sin config publica nueva. RED: 60 intentos en 60
+  ticks (`AssertionError: 60 not less than or equal to 5`); GREEN: 41 tests OK en
+  `tests.test_guardian_recovery_gap_clock` + `tests.test_trade_exit_recovery_gap`. El test
+  existente de excepcion repetida avanza 16 min por intento (conserva sus asserts de
+  marcador, un aviso y una metrica). Fuera de alcance, no tocados: lag del snapshot del
+  marcador y excepciones de callbacks de telemetria. Pendiente: validacion independiente/nativa
+  de T8.

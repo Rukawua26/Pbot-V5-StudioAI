@@ -222,6 +222,10 @@ escribir (o aunque la escritura falle) congela el baseline persistido mientras e
 avanza, y el crash duro sobre-cuenta justo el tramo que el throttle existia para acotar. Se
 estampa solo tras escritura confirmada, y el fallo emite aviso + metrica acotados
 (`OBSERVATION_PERSIST_FAILED`, `guardian_observation_persist_failed`).
+- Un fallo de escritura no se reintenta por tick: el marcador exitoso no avanza, asi que el
+reintento sigue un calendario aparte en memoria (reloj del tick, cadencia
+`OBSERVATION_PERSIST_MINUTES`, limpio al exito); si no, un writer lento retiene `db_lock` y
+retrasa los chequeos de proteccion.
 - Ninguna escritura de estado del loop puede tumbar el reloj de observacion: `db_lock`
 ausente se degrada a `nullcontext` y una excepcion del `save` se reporta, nunca se propaga.
 - Una referencia de tiempo ausente, vacia o no parseable se resuelve siempre del lado seguro

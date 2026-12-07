@@ -527,6 +527,9 @@ class ObservationPersistFailureTest(unittest.TestCase):
         self.enterContext(
             patch("core.bot_guardian._OBSERVATION_PERSIST_FAILED_AT", {}, create=True)
         )
+        self.enterContext(
+            patch("core.bot_guardian._OBSERVATION_PERSIST_RETRY_AT", {}, create=True)
+        )
 
     def test_failed_write_does_not_stamp_the_marker(self):
         trade = self._due_trade()
@@ -549,8 +552,9 @@ class ObservationPersistFailureTest(unittest.TestCase):
             side_effect=RuntimeError("database is locked")
         )
         with patch("core.bot_guardian.append_runtime_metric") as metric:
-            for _ in range(3):
-                self.assertFalse(_observe_trade_clock(bot, "BTCUSDT", trade, NOW))
+            for attempt in range(3):  # un reintento por ventana de persistencia
+                moment = NOW + timedelta(minutes=16 * attempt)
+                self.assertFalse(_observe_trade_clock(bot, "BTCUSDT", trade, moment))
         self.assertNotIn("last_guardian_check_persisted_at", trade)
         self.assertEqual(bot.brain.save_active_trade_state.call_count, 3)
         warnings = [
@@ -560,6 +564,32 @@ class ObservationPersistFailureTest(unittest.TestCase):
         ]
         self.assertEqual(len(warnings), 1)
         metric.assert_called_once()
+
+    def test_failed_write_retries_on_a_bounded_schedule_and_recovers(self):
+        # Reloj controlado (sin sleeps): 1 tick/min durante 60 min con el writer caido.
+        trade = self._due_trade()
+        bot = _bot()
+        save = MagicMock(side_effect=RuntimeError("database is locked"))
+        bot.brain.save_active_trade_state = save
+        interval = bot_guardian.OBSERVATION_PERSIST_MINUTES
+        moment = NOW
+        with patch("core.bot_guardian.append_runtime_metric"):
+            for _ in range(60):
+                self.assertFalse(_observe_trade_clock(bot, "BTCUSDT", trade, moment))
+                self.assertEqual(trade["last_guardian_check"], moment.isoformat())
+                moment += timedelta(minutes=1)
+        self.assertLessEqual(save.call_count, int(60 / interval) + 1)
+        self.assertNotIn("last_guardian_check_persisted_at", trade)
+        # El writer se recupera: el siguiente reintento vence y estampa el marcador.
+        save.side_effect = None
+        save.return_value = True
+        calls = save.call_count
+        moment += timedelta(minutes=interval)
+        self.assertFalse(_observe_trade_clock(bot, "BTCUSDT", trade, moment))
+        self.assertEqual(save.call_count, calls + 1)
+        self.assertEqual(trade["last_guardian_check_persisted_at"], moment.isoformat())
+        # Con exito el calendario de fallos se limpia: sigue la cadencia normal.
+        self.assertNotIn("BTCUSDT", bot_guardian._OBSERVATION_PERSIST_RETRY_AT)
 
     def test_successful_write_stamps_the_marker(self):
         # PRESERVE: con la escritura OK el throttle sigue avanzando.

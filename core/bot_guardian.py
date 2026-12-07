@@ -1,6 +1,7 @@
 import math
 import time
 from contextlib import nullcontext
+from datetime import datetime
 
 from config import Config
 from core.execution_safety import (
@@ -66,6 +67,13 @@ OBSERVATION_PERSIST_WARN_MINUTES = 15.0
 # trade_key -> instante monotono del ultimo aviso de persistencia fallida.
 _OBSERVATION_PERSIST_FAILED_AT: dict[str, float] = {}
 
+# trade_key -> instante (reloj del tick, `now_dt`) del ultimo intento fallido de
+# persistir. Calendario en memoria, separado de `last_guardian_check_persisted_at`
+# (que solo marca escrituras confirmadas): con el writer lento o caido, reintentar
+# en cada tick retendria `db_lock` y retrasaria los chequeos de proteccion. Reutiliza
+# la cadencia `OBSERVATION_PERSIST_MINUTES`; no es configuracion publica.
+_OBSERVATION_PERSIST_RETRY_AT: dict[str, datetime] = {}
+
 # Estados en los que el guardian no opera el trade: se observa (estampa) pero no
 # se persiste, para no resucitar una fila que el cierre esta borrando.
 _CLOSING_TRADE_STATES = frozenset(
@@ -86,8 +94,13 @@ def _trade_is_closing(trade: dict) -> bool:
     return str(trade.get("status") or "") in _CLOSING_TRADE_STATES
 
 
-def _observation_persist_due(trade: dict, now_dt) -> bool:
+def _observation_persist_due(trade: dict, now_dt, trade_key: str) -> bool:
     """True cuando toca persistir el sello de observacion (throttle, nunca por tick)."""
+    failed_at = _OBSERVATION_PERSIST_RETRY_AT.get(trade_key)
+    if failed_at is not None:
+        failed_for = (now_dt - failed_at).total_seconds() / 60.0
+        if 0.0 <= failed_for < OBSERVATION_PERSIST_MINUTES:
+            return False
     last_persisted = _parse_observed_timestamp(
         trade.get("last_guardian_check_persisted_at")
     )
@@ -146,15 +159,18 @@ def _persist_observation(bot, trade_key: str, trade: dict, now_dt) -> bool:
         with getattr(bot, "db_lock", None) or nullcontext():
             result = save_state(trade_key, trade)
     except Exception as error:  # degradar, nunca tumbar el reloj de observacion
+        _OBSERVATION_PERSIST_RETRY_AT[trade_key] = now_dt
         _warn_observation_persist_failure(bot, trade_key, error)
         return False
     if result is False:
+        _OBSERVATION_PERSIST_RETRY_AT[trade_key] = now_dt
         _warn_observation_persist_failure(
             bot, trade_key, "save_active_trade_state devolvio False"
         )
         return False
     trade["last_guardian_check_persisted_at"] = now_dt.isoformat()
     _OBSERVATION_PERSIST_FAILED_AT.pop(trade_key, None)
+    _OBSERVATION_PERSIST_RETRY_AT.pop(trade_key, None)
     return True
 
 
@@ -205,7 +221,7 @@ def _observe_trade_clock(bot, symbol: str, trade: dict, now_dt=None) -> bool:
         _persist_observation(bot, trade_key, trade, now_dt)
         return True
 
-    if baseline is not None and _observation_persist_due(trade, now_dt):
+    if baseline is not None and _observation_persist_due(trade, now_dt, trade_key):
         _persist_observation(bot, trade_key, trade, now_dt)
     return False
 
