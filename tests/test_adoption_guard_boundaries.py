@@ -1170,9 +1170,15 @@ class T6ReviewFollowUpTest(unittest.TestCase):
                 _trigger_reference_price(bot, "BTC/USDT:USDT", position), 100.0
             )
             messages = self._logged_messages(bot)
-            self.assertFalse(
-                any("settlement" in message for message in messages), messages
+            # T10/R2-001: assert the ABSENCE of any extra line by shape, not by
+            # a word: only the single latched degradation line may be emitted,
+            # so a future cross-instrument warning in any wording fails here.
+            self.assertEqual(
+                len(messages),
+                1,
+                f"only the degradation line is allowed, got {messages}",
             )
+            self.assertIn("sin precio fresco", messages[0])
             self.assertTrue(
                 any(
                     "BTC/USDT:USDT" in message and "mark" in message
