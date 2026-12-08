@@ -41,6 +41,15 @@ jobs:
           pip install -r requirements.lock
           pip install -r requirements-dev.lock
 
+      - name: Prepare offline runner containment
+        # The offline runner deliberately refuses to run without a project venv
+        # (3.12, no system site-packages) and bubblewrap; without them the
+        # containment tests fail instead of exercising the real contract.
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap
+          python -m venv .venv
+
       - name: Dependency consistency check
         run: |
           python -m pip check
