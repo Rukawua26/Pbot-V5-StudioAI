@@ -969,6 +969,28 @@ def reconcile_bootstrap_state(bot):
             if over_budget:
                 adopted_trade["adoption_risk_budget_exceeded"] = True
 
+            def _halt_over_budget_retained_stop(stop) -> None:
+                """One halt implementation for every retained-stop path.
+
+                Both the key-conflict branch and the normal branch halt
+                through this helper, so the two call sites cannot drift
+                apart (T8/R2-002).
+                """
+                halt_adoption_risk_budget(
+                    bot,
+                    symbol,
+                    adoption_risk_budget_details(
+                        risk_plan,
+                        symbol=symbol,
+                        side=info["side"],
+                        entry=entry_price,
+                        amount=amount,
+                        protection_verified=True,
+                        source="bootstrap_reconciliation",
+                        retained_trigger=adoption_stop_trigger(stop),
+                    ),
+                )
+
             def _retain_existing_stop(stop, adopted_trade=adopted_trade):
                 """Record an existing verified stop as THE protection (S3).
 
@@ -1046,36 +1068,10 @@ def reconcile_bootstrap_state(bot):
                         # non-conflict path, attributable via the recorded
                         # key_conflict marker
                         # (R1-bootstrap-conflict-overbudget-halt-skip).
-                        halt_adoption_risk_budget(
-                            bot,
-                            symbol,
-                            adoption_risk_budget_details(
-                                risk_plan,
-                                symbol=symbol,
-                                side=info["side"],
-                                entry=entry_price,
-                                amount=amount,
-                                protection_verified=True,
-                                source="bootstrap_reconciliation",
-                                retained_trigger=adoption_stop_trigger(stop),
-                            ),
-                        )
+                        _halt_over_budget_retained_stop(stop)
                     return False
                 if stop_over:
-                    halt_adoption_risk_budget(
-                        bot,
-                        symbol,
-                        adoption_risk_budget_details(
-                            risk_plan,
-                            symbol=symbol,
-                            side=info["side"],
-                            entry=entry_price,
-                            amount=amount,
-                            protection_verified=True,
-                            source="bootstrap_reconciliation",
-                            retained_trigger=adoption_stop_trigger(stop),
-                        ),
-                    )
+                    _halt_over_budget_retained_stop(stop)
                 return True
 
             if retained_stop:

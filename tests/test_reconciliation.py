@@ -1573,6 +1573,85 @@ class BootstrapAdoptionConflictTest(unittest.TestCase):
         self.assertIn("BOOTSTRAP_ADOPTION_KEY_CONFLICT", names)
         self.assertIn("ADOPTION_RISK_BUDGET_EXCEEDED", names)
 
+    @patch("core.reconciliation.Config.MAX_RISK_USD", 2.0)
+    @patch("core.reconciliation.Config.RISK_PER_TRADE_PCT", 0.012)
+    def test_conflict_with_within_budget_retained_stop_leaves_halt_inactive(self):
+        # T8/R3-conflict-skip-coverage: the false branch of the conflict halt
+        # is pinned explicitly. A within-budget retained stop on a contended
+        # trade_key skips only the occupied record and leaves the system
+        # running: no HALT flags and no budget-halt snapshot or event.
+        occupied = {"trade_key": "ETH/USDT", "symbol": "ETH/USDT", "status": "OPEN"}
+        bot = SimpleNamespace()
+        bot.lock = RLock()
+        bot.db_lock = RLock()
+        bot.active_trades = {}
+        bot.balance = 100.0
+        bot.is_paused = False
+        bot.integrity_lock_active = False
+        bot.halt_system_active = False
+        bot.log = MagicMock()
+        bot.execution = SimpleNamespace(
+            fetch_positions=lambda: [
+                {
+                    "symbol": "ETH/USDT:USDT",
+                    "contracts": 0.5,
+                    "side": "long",
+                    "entryPrice": 3000,
+                }
+            ],
+            fetch_open_orders=lambda: [
+                {
+                    "id": "existing-sl",
+                    "symbol": "ETH/USDT",
+                    "type": "STOP_MARKET",
+                    "side": "SELL",
+                    "reduceOnly": True,
+                    "amount": 0.5,
+                    "stopPrice": 2998.0,
+                    "clientOrderId": "S_EXISTING",
+                }
+            ],
+            place_hard_sl=MagicMock(),
+            # Within budget: the retained 2998 stop risks 0.5 * (3000 - 2998)
+            # = $1, under the min(100 * 0.012, 2.0) = $1.2 budget.
+            fetch_ticker=lambda _symbol: {"last": 2950},
+        )
+        bot.get_current_balance = lambda: 100.0
+        bot.brain = SimpleNamespace(
+            save_active_trade_state=MagicMock(),
+            save_error_snapshot=MagicMock(),
+            delete_active_trade_state=MagicMock(),
+        )
+
+        with patch("core.reconciliation.append_execution_event") as events:
+            real_classify = reconciliation_classify_adoption_stops
+
+            def _classify(*args, **kwargs):
+                # A concurrent writer takes the key after the DB snapshot and
+                # before the retained-stop write: that is the conflict.
+                bot.active_trades["ETH/USDT"] = occupied
+                result = real_classify(*args, **kwargs)
+                bot.active_trades["ETH/USDT"] = occupied
+                return result
+
+            with patch("core.reconciliation.classify_adoption_stops", _classify):
+                reconcile_bootstrap_state(bot)
+
+        self.assertIs(bot.active_trades["ETH/USDT"], occupied)
+        bot.brain.save_active_trade_state.assert_not_called()
+        bot.execution.place_hard_sl.assert_not_called()
+        self.assertFalse(bot.halt_system_active)
+        self.assertFalse(bot.is_paused)
+        self.assertFalse(bot.integrity_lock_active)
+        reasons = [
+            call.args[1] for call in bot.brain.save_error_snapshot.call_args_list
+        ]
+        self.assertIn("BOOTSTRAP_ADOPTION_KEY_CONFLICT", reasons)
+        self.assertNotIn("ADOPTION_RISK_BUDGET_EXCEEDED", reasons)
+        names = [call.args[1] for call in events.call_args_list]
+        self.assertIn("BOOTSTRAP_ADOPTION_KEY_CONFLICT", names)
+        self.assertNotIn("ADOPTION_RISK_BUDGET_EXCEEDED", names)
+
 
 if __name__ == "__main__":
     unittest.main()

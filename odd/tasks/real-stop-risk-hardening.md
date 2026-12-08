@@ -164,7 +164,9 @@ Keep each behavior in its own tested and independently verified work-unit commit
   call, inviting drift); `R2-003` (the 15.0 default is repeated in the fallback and the handler);
   `R3-conflict-skip-coverage` (the false branch of the conflict halt relies on pre-existing tests
   rather than an explicit new assertion).
-  Commit: pending. Risk: item 2.
+  Commit: pending - IMPLEMENTED (L34): all eight closed with RED first (4 observed failures; the
+  shared-constant and helper-extraction items have no observable behavior to reverse).
+  Risk: item 2.
 
 - T5: S2/S3/S5/S6/S9, route bounded worker per unit (sequential: T5a and T5c share
   `core/bot_wallet_sync.py`) + independent verifier + native review per commit, commit: pending -
@@ -868,3 +870,20 @@ Keep each behavior in its own tested and independently verified work-unit commit
   (conflict halt, key forms, zero window, negative age, degradation log) and found the one gap it
   left, "no log when the live map is empty", which is now pinned by
   `test_no_degradation_log_when_the_live_map_is_empty` and fails under `if prices:` -> `if True:`.
+- L34: T8 implemented in one unit (`core/bot_wallet_sync.py`, `core/reconciliation.py` plus two test
+  files; 296 inserted lines, 5 new tests). Decisions and evidence: the degradation line is now a
+  latched state transition per symbol (`ticker_reference_degraded_symbols`, entered once, silent
+  while degraded, re-armed by a fresh hit, cleared at 1000 symbols) instead of a per-call print; an
+  explicit zero or negative freshness window returns the mark BEFORE any comparison, so an age of
+  exactly 0.0 is no longer accepted while the comment says nothing is fresh; a fresh hit coming from
+  a settlement-stripped key of a settlement-suffixed symbol logs the key used and the dropped
+  suffix, making the cross-instrument reference observable instead of silent; the two 15.0 literals
+  became `_WS_TICKER_MAX_AGE_DEFAULT_SECONDS`; the adoption-over-budget halt is one helper
+  `_halt_over_budget_retained_stop` used by both the conflict and the normal branch; and a new test
+  pins that a within-budget contended trade_key leaves `halt_system_active` False. RED observed:
+  three degradation lines for three degraded calls (`3 != 1`); the bounded-set assertion
+  (`'BTC/USDT:USDT' not found in {1000 OLD symbols}`); zero window accepting age 0.0 (`101.0 !=
+  100.0`); no cross-instrument line (`False is not true : []`). GREEN: five focused suites 173
+  tests OK; ruff check/format RC0 (304 files); mypy 139 files RC0. Independent verification and
+  commit pending. Out-of-scope note for a later item: `core/bot_cycles.py` repeats the same 15.0
+  literal and was left untouched by design (outside this unit's surfaces).

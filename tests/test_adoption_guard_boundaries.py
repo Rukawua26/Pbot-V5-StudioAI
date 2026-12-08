@@ -1053,6 +1053,102 @@ class T6ReviewFollowUpTest(unittest.TestCase):
         )
         self.assertEqual(_trigger_reference_price(bot, "BTC/USDT", position), 100.0)
 
+    def test_degradation_log_latches_per_symbol_and_rearms_on_fresh_price(self):
+        # T8/R3-log-repeat/R1-degradation-log-race/R4-001: the degradation
+        # line is a state transition, not a per-call print. Exactly one line
+        # when the symbol enters the degraded state, silent while it stays
+        # degraded, and re-armed when a fresh price is found again.
+        position = {"markPrice": 100.0}
+        bot = self._price_bot({"ETHUSDT": 5.0}, {"ETHUSDT": monotonic_now()})
+        for _ in range(3):
+            self.assertEqual(
+                _trigger_reference_price(bot, "BTC/USDT:USDT", position), 100.0
+            )
+        self.assertEqual(
+            len([m for m in self._logged_messages(bot) if "mark" in m]),
+            1,
+            self._logged_messages(bot),
+        )
+        # A fresh hit re-arms the latch for the next degradation.
+        bot.live_prices["BTC/USDT:USDT"] = 101.0
+        bot.live_prices_ts["BTC/USDT:USDT"] = monotonic_now()
+        self.assertEqual(
+            _trigger_reference_price(bot, "BTC/USDT:USDT", position), 101.0
+        )
+        del bot.live_prices["BTC/USDT:USDT"]
+        del bot.live_prices_ts["BTC/USDT:USDT"]
+        for _ in range(2):
+            self.assertEqual(
+                _trigger_reference_price(bot, "BTC/USDT:USDT", position), 100.0
+            )
+        self.assertEqual(
+            len([m for m in self._logged_messages(bot) if "mark" in m]),
+            2,
+            self._logged_messages(bot),
+        )
+
+    def test_degradation_latch_set_is_bounded(self):
+        # T8/R4-001: the per-symbol latch is bounded, so a long multi-symbol
+        # outage cannot grow it without bound: crossing the bound clears the
+        # set and the current symbol re-enters as the only latched member.
+        position = {"markPrice": 100.0}
+        bot = self._price_bot({"ETHUSDT": 5.0}, {"ETHUSDT": monotonic_now()})
+        bot.ticker_reference_degraded_symbols = {f"OLD{i}" for i in range(1000)}
+        self.assertEqual(
+            _trigger_reference_price(bot, "BTC/USDT:USDT", position), 100.0
+        )
+        latch = bot.ticker_reference_degraded_symbols
+        self.assertIn("BTC/USDT:USDT", latch)
+        self.assertNotIn("OLD0", latch)
+        self.assertLessEqual(len(latch), 1000)
+
+    def test_zero_or_negative_window_rejects_age_exactly_zero(self):
+        # T8/R2-001: an explicit zero (or negative) freshness window means
+        # "nothing is fresh", enforced before any freshness comparison, so a
+        # stamp at exactly the reference clock (age == 0.0) is not accepted.
+        now = 4321.0
+        prices = {"BTC/USDT": 101.0}
+        stamps = {"BTC/USDT": now}
+        position = {"markPrice": 100.0}
+        for window in (0, -5.0):
+            with self.subTest(window=window):
+                with (
+                    patch.object(Config, "WS_TICKER_MAX_AGE_SECONDS", window),
+                    patch("core.bot_wallet_sync.monotonic_now", return_value=now),
+                ):
+                    bot = self._price_bot(prices, stamps)
+                    self.assertEqual(
+                        _trigger_reference_price(bot, "BTC/USDT", position), 100.0
+                    )
+
+    def test_settlement_stripped_fresh_hit_is_logged_as_cross_instrument(self):
+        # T8/R1-crossmarket-ticker-fallback: when a settlement-suffixed perp
+        # consumes a settlement-stripped key, the line must name the key used
+        # and say the settlement suffix was dropped, so the cross-instrument
+        # reference is visible; a hit under the symbol's own suffixed key (or
+        # a plain symbol) stays silent.
+        position = {"markPrice": 100.0}
+        bot = self._price_bot({"BTCUSDT": 101.0}, {"BTCUSDT": monotonic_now()})
+        self.assertEqual(
+            _trigger_reference_price(bot, "BTC/USDT:USDT", position), 101.0
+        )
+        messages = self._logged_messages(bot)
+        self.assertTrue(
+            any(
+                "BTCUSDT" in message and "settlement" in message for message in messages
+            ),
+            messages,
+        )
+        for symbol, key in (
+            ("BTC/USDT:USDT", "BTC/USDT:USDT"),
+            ("BTC/USDT", "BTC/USDT"),
+        ):
+            bot = self._price_bot({key: 101.0}, {key: monotonic_now()})
+            self.assertEqual(_trigger_reference_price(bot, symbol, position), 101.0)
+            self.assertFalse(
+                any("settlement" in message for message in self._logged_messages(bot))
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
