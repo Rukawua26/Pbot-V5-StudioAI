@@ -136,6 +136,20 @@ Keep each behavior in its own tested and independently verified work-unit commit
   contracts/chaos 8-of-8/recovery-drill RC0. Independent verification and commit pending.
   Risk: item 2.
 
+- T7: S2/S3/S6 non-blocking advisories from native review `review-a69ce321a0cef457` of `78907d3`
+  (approved on all four lenses; advisories only, separate later work, never a reason to re-run that
+  review): `R1-bootstrap-conflict-overbudget-halt-skip` (baseline: the conflict branch returns before
+  the over-budget halt, so a retained over-budget stop on a contended key never halts, and the
+  conflict record carries no over-budget marker); `R2-001` (the helper name and docstring promise
+  more than `_provable_orphan_client_id` delivers: the exchange-id match lives at the caller);
+  `R3-001`/`R4-liveprice-key-coverage` (the live ticker lookup tries only `<SYMBOL>` and its
+  slash-stripped form, so a settlement-suffixed symbol would silently degrade to the mark price,
+  with no diagnostic); `R3-002` (`float(... or 15.0)` turns an explicit 0 freshness window back
+  into the default); `R3-003` (this document's L30 per-file test count was off by one, corrected in
+  place); `R4-stamp-clock-assumption` (`monotonic_now() - stamp` reads as fresh if the writer ever
+  stamps with a wall clock; a negative age should be untrusted).
+  Commit: pending. Risk: item 2.
+
 - T5: S2/S3/S5/S6/S9, route bounded worker per unit (sequential: T5a and T5c share
   `core/bot_wallet_sync.py`) + independent verifier + native review per commit, commit: pending -
   OPEN. Close the seven corroborated findings of native review `review-1fe29cf2ee213de2` on
@@ -776,7 +790,7 @@ Keep each behavior in its own tested and independently verified work-unit commit
   is pinned by tests, not prose; (7) `_trigger_reference_price` uses the fresh live ticker close
   (last price, what a STOP_MARKET triggers on) and falls back to the position mark when the feed is
   absent, stale or the bot has no price lock (`R1-markprice-not-exchange-trigger-reference`).
-  New tests: 7 in `tests/test_adoption_guard_boundaries.py` (T6ReviewFollowUpTest), 1 in
+  New tests: 6 in `tests/test_adoption_guard_boundaries.py` (T6ReviewFollowUpTest), 1 in
   `tests/test_reconciliation.py` (BootstrapAdoptionConflictTest, conflict injected between the DB
   snapshot and the retained-stop write, which is the only way that race is reachable), 2 in
   `tests/test_adoption_risk_budget.py` (WalletTriggerReferenceTest). RED observed: 2 failures + 1
@@ -799,3 +813,13 @@ Keep each behavior in its own tested and independently verified work-unit commit
   before the over-budget halt, consistent with "skip only that record". The verifier's scratch full
   run had 6 `test_offline_isolated_runner` errors from the missing scratch `.venv` (environment, not
   code); the real repository block stayed 1855 tests OK.
+- L31: T6 committed as `78907d3` (one unit) and natively reviewed: lineage
+  `review-a69ce321a0cef457`, tier high, four lenses (risk, resilience, readability, reliability),
+  reviewers glm-5.3 / glm-5.3-flash / deepseek-v4.1-flash / glm-5.3-flash, all `stopReason: stop`,
+  total cost about US$0.23, state approved and the acknowledgement burned the authority. Seven
+  non-blocking advisory findings were admitted and opened as T7 (above); under the review contract
+  they are later work and never a reason to re-run this candidate. The reviewer of the reliability
+  lens confirmed the touched surfaces are pinned; two of its advisories targeted this document's own
+  accounting, which is corrected here. Before the review, independent verification PASSed all seven
+  T6 items by reversal and its three test-gap findings were closed (existing-stop wiring, the R4-002
+  report half, and the log assertion).
