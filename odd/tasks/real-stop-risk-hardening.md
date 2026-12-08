@@ -182,6 +182,23 @@ Keep each behavior in its own tested and independently verified work-unit commit
   the position mark is the right fallback), cross-instrument notice deleted, latch evicts one entry.
   Risk: item 2.
 
+- T10: advisories from native review `review-de0d978f3739ff81` of `ad05ab6` (approved on all four
+  lenses). `R2-001` is CLOSED in `57de77d` (the rejection test now requires exactly one emitted line
+  and that line to be the degradation notice, so no cross-instrument warning in any wording can
+  pass). The rest are ACCEPTED AS KNOWN STATE, deliberately not scheduled: `R2-002`/`R3-002`/
+  `R4-latch-evict-relog-churn` (the docstring states one eviction cycle while sustained churn can
+  chain evictions; the bound holds and base `clear()` re-logged every symbol at once, so this is
+  strictly better than baseline); `R3-001` (the `pop()` on the bound relies on `_TICKER_DEGRADED_
+  SYMBOLS_MAX >= 1`, true by the constant and pinned by a test, but without an inline guard);
+  `R3-003` (the same-instrument keying of `live_prices` is inferred from the writer and the prior
+  comment, not proven by this candidate).
+  Decision: the review chain T6 -> T7 -> T8 -> T9 produced only non-blocking findings of decreasing
+  severity (protection warnings first, then log churn and documentation precision), and two of the
+  T8 findings were regressions of the unit's own fix rather than of shipped behaviour. Further
+  advisories are recorded here as accepted known state instead of opening a new task, so the unit
+  of work stays the protective behaviour, not the log text.
+  Risk: none scheduled.
+
 - T5: S2/S3/S5/S6/S9, route bounded worker per unit (sequential: T5a and T5c share
   `core/bot_wallet_sync.py`) + independent verifier + native review per commit, commit: pending -
   OPEN. Close the seven corroborated findings of native review `review-1fe29cf2ee213de2` on
@@ -928,3 +945,13 @@ Keep each behavior in its own tested and independently verified work-unit commit
   tests OK; ruff check/format RC0 (304 files); mypy 139 files RC0. This intentionally reverses the
   T7 cross-instrument visibility in favor of rejecting the other instrument, which is the safer
   rule for a REAL protective stop reference. Independent verification, commit and review pending.
+- L37: T9 committed as `ad05ab6` and natively reviewed: lineage `review-de0d978f3739ff81`, tier high,
+  four lenses, reviewers glm-5.3 / glm-5.3-flash / deepseek-v4.1-flash / glm-5.3-flash, all
+  `stopReason: stop`, cost about US$0.04, approved, acknowledgement burned the authority. The
+  decision it carried is now explicit in code: a settlement-stripped key is a different instrument
+  and is never a perp trigger reference; the position mark is the right fallback. Six advisories were
+  admitted: one was a real test-quality hole (the rejection asserted the absence of the substring
+  "settlement", which any differently-worded warning would satisfy) and is closed in the test-only
+  commit `57de77d`; the other five are accepted as known state in T10. This ends the review chain by
+  decision: publishing the branch is the remaining human call, and T1 independent verification and
+  T10 testnet keys remain the only other open items on this feature.
