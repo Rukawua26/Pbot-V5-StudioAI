@@ -130,7 +130,11 @@ Keep each behavior in its own tested and independently verified work-unit commit
   `R2-002`); reconcile the guarded owned-stop persist skip site too (`R4-002`); pin the
   own-coid provenance invariant with a test (`R1-own-coid-invariant`); align the wallet trigger
   reference with the exchange trigger price (`R1-markprice-not-exchange-trigger-reference`).
-  Commit: pending. Risk: item 2.
+  Commit: pending - IMPLEMENTED (L30): all seven advisories closed with RED first in one unit
+  (core/bot_wallet_sync.py, core/reconciliation.py; 9 new tests). Focused suites 163 RC0; full CI
+  block green: 1855 tests OK (skipped=5), coverage 82%, compileall/ruff/mypy/no-silent-pass/
+  contracts/chaos 8-of-8/recovery-drill RC0. Independent verification and commit pending.
+  Risk: item 2.
 
 - T5: S2/S3/S5/S6/S9, route bounded worker per unit (sequential: T5a and T5c share
   `core/bot_wallet_sync.py`) + independent verifier + native review per commit, commit: pending -
@@ -757,3 +761,41 @@ Keep each behavior in its own tested and independently verified work-unit commit
   placed) -> GREEN 20/20 RC0; `tests.test_advanced_runtime_flows` 11/11 RC0; a scratch revert of
   the notional check reintroduces only that failure. Not reachable from validated inputs, so no
   reachable REAL/PAPER/SHADOW behaviour changes.
+- L30: T6 implemented (seven advisories of `review-bbad76bb8fae6328`, one unit, RED first):
+  (1) `_reconcile_orphan_stop_after_close` requires a non-empty fetched id before cancelling
+  (`R2-001`); (2) a verified orphan whose status is terminal is resolved with
+  `ORPHAN_INFLIGHT_STOP_ALREADY_TERMINAL`, no halt and no cancel (`R3-orphan-terminal-status-halt`,
+  `R4-001`); (3) new `_provable_orphan_client_id` is the single provenance rule: the recorded coid
+  counts only when the recorded exchange id is that exact order and it outranks the pending repair
+  reservation; the exchange order's own coid is never usable (`R1-own-coid-invariant`,
+  `R1/R3-coid-precedence`); (4) an occupied `trade_key` in bootstrap skips only that record, is not
+  counted as adopted, and leaves a visible `BOOTSTRAP_ADOPTION_KEY_CONFLICT` snapshot + event
+  without halting the pass (`R1-bootstrap-conflict-skip`, `R2-002`); (5) the guarded owned-stop
+  persist skip reconciles the superseded stop when a coid is provable and otherwise reports it as
+  partial protection instead of halting on an unverifiable identity (`R4-002`); (6) the invariant
+  is pinned by tests, not prose; (7) `_trigger_reference_price` uses the fresh live ticker close
+  (last price, what a STOP_MARKET triggers on) and falls back to the position mark when the feed is
+  absent, stale or the bot has no price lock (`R1-markprice-not-exchange-trigger-reference`).
+  New tests: 7 in `tests/test_adoption_guard_boundaries.py` (T6ReviewFollowUpTest), 1 in
+  `tests/test_reconciliation.py` (BootstrapAdoptionConflictTest, conflict injected between the DB
+  snapshot and the retained-stop write, which is the only way that race is reachable), 2 in
+  `tests/test_adoption_risk_budget.py` (WalletTriggerReferenceTest). RED observed: 2 failures + 1
+  import error before the code existed. One existing expectation kept as-is on purpose: the wallet
+  "status moved before the guard" case still asserts no HALT, because the superseded stop in that
+  fixture is external and therefore has no provenance to cancel by; the new sibling test pins that
+  half explicitly. Gates: 163 focused tests RC0; full block 1855 tests OK (skipped=5) 517s,
+  coverage 82%, compileall/ruff/ruff-format/mypy (139 files)/check_no_silent_pass/contracts/
+  chaos 8-of-8/recovery-drill all RC0. Diff: 5 files, ~490 inserted lines (core ~165, tests ~350).
+  L30 addendum (independent verification PASS on all seven, three test gaps closed): the verifier
+  found that reverting site 1 (the existing-stop skip) to its T5b shape
+  (`_order_client_id(existing_sl) or pending_coid`) left every test green, so that wiring was
+  unguarded; `test_existing_stop_skip_reconciles_only_a_provable_identity` now drives
+  `_ensure_hard_sl_attached` to that exact skip with an exchange order carrying a coid the bot
+  recorded and a recorded exchange id naming a different order, and it fails under that revert
+  (cancelled by `BOT-RECORDED` instead of failing closed). The R4-002 "report it" half now asserts
+  the `protección parcial` log line, which was unasserted. Accepted non-blocking: the `adopted`
+  counter miscount on conflict is externally unobservable (it only feeds a summary log printed when
+  a counter is non-zero), and the conflict path skips `halt_adoption_risk_budget` because it returns
+  before the over-budget halt, consistent with "skip only that record". The verifier's scratch full
+  run had 6 `test_offline_isolated_runner` errors from the missing scratch `.venv` (environment, not
+  code); the real repository block stayed 1855 tests OK.

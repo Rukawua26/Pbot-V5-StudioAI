@@ -22,7 +22,7 @@ from core.reconciliation import (
     reference_price_from_position,
 )
 from core.symbol_utils import normalize_position_symbol
-from core.time_utils import parse_datetime_utc, utc_now
+from core.time_utils import monotonic_now, parse_datetime_utc, utc_now
 from core.trade_helpers import _emergency_market_close
 from core.trade_keys import find_trade_key, make_trade_key, normalize_trade_side
 from tools.notifier import send_telegram_msg
@@ -30,6 +30,11 @@ from tools.notifier import send_telegram_msg
 _OPEN_ENTRY_ORDER_LOOKUP_FAILED = object()
 _HARD_SL_ORDER_LOOKUP_FAILED = object()
 _ADOPTION_WINDOW_CLOSED = object()
+# An order the exchange no longer keeps: an orphan that is already out of the
+# book is resolved, not an unverifiable identity (R3-orphan-terminal-status-halt).
+_TERMINAL_ORDER_STATUSES = frozenset(
+    {"canceled", "cancelled", "expired", "filled", "closed"}
+)
 
 
 def _bool_reduce_only(order: dict) -> bool:
@@ -280,6 +285,52 @@ def _cancel_stale_sl(bot, symbol: str, stale_id: str, new_id) -> None:
         )
 
 
+def _provable_orphan_client_id(trade: dict, order) -> str:
+    """The clientOrderId THIS bot provably sent for ``order``, else "".
+
+    Provenance is never read from the exchange order itself: canceling by a
+    coid taken from the book could hit a manual stop the bot never placed.
+    The recorded coid counts only when the recorded exchange id is the exact
+    order, and it outranks the pending repair reservation, which may never
+    have reached the exchange (R1-own-coid-invariant, R1/R3-coid-precedence).
+    """
+    order_id = str((order or {}).get("id") or "")
+    recorded_id = str(trade.get("sl_exchange_order_id") or "")
+    if order_id and recorded_id and recorded_id == order_id:
+        recorded_coid = str(trade.get("sl_client_order_id") or "")
+        if recorded_coid:
+            return recorded_coid
+    return str(trade.get("sl_repair_pending_client_order_id") or "")
+
+
+def _trigger_reference_price(bot, symbol: str, position) -> float | None:
+    """Last traded price a STOP_MARKET triggers on, else the position mark.
+
+    The exchange triggers a STOP_MARKET on the last price, so judging a derived
+    stop as crossed against markPrice rejects stops the exchange would honour
+    (R1-markprice-not-exchange-trigger-reference). The live ticker stream
+    already carries that last price; a stale entry is not a reference, so it
+    falls back to the mark price present in the fetched payload.
+    """
+    mark = reference_price_from_position(position)
+    lock = getattr(bot, "price_lock", None)
+    if lock is None:
+        return mark
+    max_age = float(getattr(Config, "WS_TICKER_MAX_AGE_SECONDS", 15.0) or 15.0)
+    with lock:
+        prices = getattr(bot, "live_prices", None) or {}
+        stamps = getattr(bot, "live_prices_ts", None) or {}
+        for key in (symbol, str(symbol).replace("/", "")):
+            try:
+                price = float(prices.get(key) or 0.0)
+                stamp = float(stamps.get(key) or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if price > 0 and stamp > 0 and (monotonic_now() - stamp) <= max_age:
+                return price
+    return mark
+
+
 def _reconcile_orphan_stop_after_close(
     bot, symbol: str, order, client_order_id: str, what: str
 ) -> None:
@@ -334,13 +385,28 @@ def _reconcile_orphan_stop_after_close(
     fetched_id = str(fetched.get("id") or "")
     status = str(fetched.get("status") or "").lower()
     if (
-        _order_client_id(fetched) != coid
+        not fetched_id
+        or _order_client_id(fetched) != coid
         or (order_id and fetched_id != order_id)
-        or status in {"canceled", "cancelled", "expired", "filled", "closed"}
     ):
+        # R2-001: without a fetched id there is nothing to cancel; a ticket
+        # that matches the coid but names no order stays unverifiable.
         details["fetched_id"] = fetched_id
         details["fetched_status"] = status
         _halt_wallet_sync(bot, "ORPHAN_INFLIGHT_STOP_IDENTITY_UNVERIFIED", details)
+        return
+    if status in _TERMINAL_ORDER_STATUSES:
+        # The exact order is already out of the book (cancelled by the close,
+        # filled or expired): resolved, not an unverifiable identity.
+        append_execution_event(
+            bot,
+            "ORPHAN_INFLIGHT_STOP_ALREADY_TERMINAL",
+            dict(details, fetched_id=fetched_id, status=status),
+        )
+        bot.log(
+            f"↩️ {symbol}: el stop {fetched_id} de {what} ya estaba {status}; "
+            "sin huérfano que cancelar."
+        )
         return
     cancel = getattr(bot.execution, "cancel_order", None)
     if not callable(cancel):
@@ -565,23 +631,14 @@ def _ensure_hard_sl_attached(
             require_open=guard is not None,
         ):
             # The close landed before the existing stop could be recorded: it
-            # stays in the book unowned (R1-001). Reconcile the exact identity.
-            # The clientOrderId must be one THIS bot sent: reading it from the
-            # exchange order would make the identity check self-referential and
-            # could cancel a manual stop the bot never placed. Own identity is
-            # provable only when the booked stop is the one this trade recorded,
-            # or when the repair reservation named it.
-            recorded_id = str(trade.get("sl_exchange_order_id") or "")
-            own_coid = (
-                str(trade.get("sl_client_order_id") or "")
-                if recorded_id and recorded_id == str(existing_sl.get("id") or "")
-                else ""
-            )
+            # stays in the book unowned (R1-001). Reconcile the exact identity:
+            # only a coid this bot provably sent is usable (R1-own-coid-invariant),
+            # and a recorded coid outranks the pending reservation.
             _reconcile_orphan_stop_after_close(
                 bot,
                 symbol,
                 existing_sl,
-                pending_coid or own_coid,
+                _provable_orphan_client_id(trade, existing_sl),
                 "el SL existente detectado tras el cierre",
             )
             return False
@@ -1145,6 +1202,27 @@ def _adopt_trade_protection(
                     "el stop previo conocido",
                     require_open=True,
                 ):
+                    # The close landed before the superseded stop could be
+                    # recorded, so it stays in the book unowned. Reconcile it by
+                    # the exact identity this bot provably sent; an external stop
+                    # has no provenance to cancel by, so it keeps protecting the
+                    # exchange exposure and is only reported (R4-002).
+                    orphan_coid = _provable_orphan_client_id(trade, superseded[0])
+                    if orphan_coid:
+                        _reconcile_orphan_stop_after_close(
+                            bot,
+                            symbol,
+                            superseded[0],
+                            orphan_coid,
+                            "el stop previo conocido detectado tras el cierre",
+                        )
+                    else:
+                        bot.log(
+                            f"↩️ {symbol}: el stop previo conocido {owned_stop_id} "
+                            "no se pudo registrar y no tiene una identidad enviada "
+                            "por este bot; queda en el libro como protección parcial "
+                            "(sin cancelar)."
+                        )
                     return
     adopted_side = str(trade.get("side") or "")
     adopted_entry = float(trade.get("entry") or 0.0)
@@ -1296,6 +1374,8 @@ def sync_wallet(bot):
                         "pnl": float(pos.get("unrealizedPnl") or 0),
                         # Already in the payload: no extra network call here.
                         "mark": reference_price_from_position(pos),
+                        # Last price the exchange STOP_MARKET triggers on.
+                        "trigger_reference": _trigger_reference_price(bot, symbol, pos),
                     }
                 )
                 sides_by_symbol.setdefault(symbol, set()).add(side)
@@ -1320,6 +1400,7 @@ def sync_wallet(bot):
                 "entry": info["entry"],
                 "pnl": info["pnl"],
                 "mark": info["mark"],
+                "trigger_reference": info.get("trigger_reference"),
             }
 
         # LOG DE DIAGNÓSTICO: Ver qué detecta Binance
@@ -1472,7 +1553,7 @@ def sync_wallet(bot):
                     balance=float(getattr(bot, "balance", 0.0) or 0.0),
                     risk_fraction=getattr(Config, "RISK_PER_TRADE_PCT", 0.0),
                     price_tick=_price_tick(bot, symbol),
-                    reference_price=info.get("mark"),
+                    reference_price=info.get("trigger_reference") or info.get("mark"),
                 )
                 if risk_plan is not None:
                     sl = risk_plan["target_stop"]

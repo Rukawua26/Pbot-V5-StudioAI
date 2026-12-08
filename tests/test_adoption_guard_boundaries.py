@@ -6,7 +6,10 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from config import Config
 from core.bot_wallet_sync import (
+    _adopt_trade_protection,
     _adoption_boundary_open,
+    _ensure_hard_sl_attached,
+    _provable_orphan_client_id,
     _reconcile_orphan_stop_after_close,
     classify_adoption_stops,
     sync_wallet,
@@ -687,6 +690,286 @@ class AdoptionGuardBoundaryTest(unittest.TestCase):
             for call in bot.brain.save_error_snapshot.call_args_list
         ]
         self.assertIn("ORPHAN_INFLIGHT_STOP_CANCEL_FAILED", reasons)
+
+
+class T6ReviewFollowUpTest(unittest.TestCase):
+    """T6: the seven advisories of the T5c native review.
+
+    Each one is a narrow hole in the T5c protection work: a cancel with no
+    provable id, a terminal stop treated as unresolved, a reservation that
+    outranks a recorded identity, an unrecorded stop after a guarded persist
+    skip, and a bootstrap conflict that vanishes without a trace.
+    """
+
+    def setUp(self):
+        for target, attr, value in (
+            (Config, "MAX_RISK_USD", 5.0),
+            (Config, "RISK_PER_TRADE_PCT", 0.005),
+            (Config, "PAPER_MODE", False),
+            (OperationalConfig, "ORPHAN_ADOPTION_MIN_SIZE_USD", 10.0),
+            (OperationalConfig, "ORPHAN_ADOPTION_MAX_SIZE_USD", 100000.0),
+        ):
+            p = patch.object(target, attr, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _bot(self):
+        calls = []
+        bot = SimpleNamespace(
+            lock=RLock(),
+            db_lock=RLock(),
+            balance_lock=RLock(),
+            active_trades={},
+            balance=1000.0,
+            is_paused=False,
+            integrity_lock_active=False,
+            halt_system_active=False,
+            get_current_balance=lambda: 1000.0,
+            log=MagicMock(),
+        )
+        bot.brain = SimpleNamespace(
+            save_active_trade_state=MagicMock(return_value=True),
+            save_error_snapshot=MagicMock(),
+            delete_active_trade_state=MagicMock(),
+        )
+        bot.execution = SimpleNamespace(
+            fetch_positions=lambda: [],
+            fetch_open_orders=lambda _symbol=None: [],
+            place_hard_sl=MagicMock(),
+            cancel_order=MagicMock(
+                side_effect=lambda _symbol, order_id: calls.append(("cancel", order_id))
+            ),
+        )
+        return bot, calls
+
+    def _reasons(self, bot):
+        return [
+            call.args[2].get("reason")
+            for call in bot.brain.save_error_snapshot.call_args_list
+        ]
+
+    def test_orphan_reconcile_requires_a_fetched_order_id_before_cancel(self):
+        # R2-001: a coid-matching reply without an id used to reach
+        # cancel(symbol, ""), which targets nothing and hides the ambiguity.
+        bot, calls = self._bot()
+        bot.execution.fetch_order_by_client_id = MagicMock(
+            return_value={"clientOrderId": "BOT-1", "status": "open"}
+        )
+
+        _reconcile_orphan_stop_after_close(
+            bot, "BTC/USDT", {"clientOrderId": "BOT-1"}, "BOT-1", "el SL existente"
+        )
+
+        self.assertEqual(calls, [])
+        self.assertTrue(bot.halt_system_active)
+        self.assertIn("ORPHAN_INFLIGHT_STOP_IDENTITY_UNVERIFIED", self._reasons(bot))
+
+    def test_terminal_verified_orphan_is_resolved_without_halting(self):
+        # R3-orphan-terminal-status-halt/R4-001: a stop already canceled or
+        # expired is resolved, not an unresolvable identity.
+        bot, calls = self._bot()
+        bot.execution.fetch_order_by_client_id = MagicMock(
+            return_value={
+                "id": "sl-1",
+                "clientOrderId": "BOT-1",
+                "status": "canceled",
+            }
+        )
+
+        with patch("core.bot_wallet_sync.append_execution_event") as events:
+            _reconcile_orphan_stop_after_close(
+                bot,
+                "BTC/USDT",
+                {"id": "sl-1", "clientOrderId": "BOT-1"},
+                "BOT-1",
+                "el SL existente",
+            )
+
+        self.assertEqual(calls, [])
+        self.assertFalse(bot.is_paused)
+        self.assertFalse(bot.integrity_lock_active)
+        self.assertFalse(bot.halt_system_active)
+        self.assertEqual(self._reasons(bot), [])
+        names = [call.args[1] for call in events.call_args_list]
+        self.assertIn("ORPHAN_INFLIGHT_STOP_ALREADY_TERMINAL", names)
+
+    def test_provable_coid_prefers_the_recorded_identity(self):
+        # R1-own-coid-invariant + R1/R3-coid-precedence: the recorded coid is
+        # provable when the recorded exchange id is that exact order, and it
+        # outranks a reservation that may never have reached the exchange. The
+        # exchange order's own coid is never usable provenance.
+        recorded = {
+            "sl_exchange_order_id": "sl-1",
+            "sl_client_order_id": "BOT-RECORDED",
+            "sl_repair_pending_client_order_id": "BOT-PENDING",
+        }
+        self.assertEqual(
+            _provable_orphan_client_id(recorded, {"id": "sl-1"}), "BOT-RECORDED"
+        )
+        self.assertEqual(
+            _provable_orphan_client_id(recorded, {"id": "sl-other"}), "BOT-PENDING"
+        )
+        self.assertEqual(
+            _provable_orphan_client_id(
+                {"sl_repair_pending_client_order_id": "BOT-PENDING"},
+                {"id": "sl-1", "clientOrderId": "USER-COID"},
+            ),
+            "BOT-PENDING",
+        )
+        self.assertEqual(
+            _provable_orphan_client_id({}, {"id": "sl-1", "clientOrderId": "USER"}),
+            "",
+        )
+
+    def test_owned_stop_persist_skip_reconciles_the_exact_identity(self):
+        # R4-002: the guarded owned-stop persist was the only skip site that
+        # left a superseded stop in the book unowned and unrecorded.
+        bot, calls = self._bot()
+        trade = {
+            "trade_key": "BTC/USDT",
+            "symbol": "BTC/USDT",
+            "side": "BUY",
+            "entry": 100.0,
+            "amount": 10.0,
+            "sl": 99.5,
+            "status": "OPEN",
+            "sl_exchange_order_id": "sl-owned",
+            "sl_client_order_id": "BOT-RECORDED",
+        }
+        bot.active_trades["BTC/USDT"] = trade
+        owned = {
+            "id": "sl-owned",
+            "type": "STOP_MARKET",
+            "side": "sell",
+            "reduceOnly": True,
+            "amount": 10.0,
+            "stopPrice": 96.0,
+            "clientOrderId": "BOT-RECORDED",
+        }
+        bot.execution.fetch_order_by_client_id = MagicMock(
+            return_value={**owned, "status": "open"}
+        )
+        info = {"symbol": "BTC/USDT", "side": "BUY", "entry": 100.0, "amount": 10.0}
+
+        def _classify(*_args, **_kwargs):
+            # The close lands while the book is read: the guarded persist skips.
+            bot.active_trades.pop("BTC/USDT", None)
+            return [], [owned]
+
+        with patch("core.bot_wallet_sync._classify_adopted_stops", _classify):
+            _adopt_trade_protection(
+                bot, "BTC/USDT", "BTC/USDT", trade, info, plan=object()
+            )
+
+        bot.execution.fetch_order_by_client_id.assert_called_once_with(
+            "BTC/USDT", "BOT-RECORDED"
+        )
+        self.assertEqual(calls, [("cancel", "sl-owned")])
+        self.assertFalse(bot.halt_system_active)
+
+    def test_owned_stop_without_provenance_is_reported_not_cancelled(self):
+        # R4-002, the other half: an external stop the bot never sent has no
+        # provenance to cancel by, so it keeps protecting the exposure and the
+        # skip is reported instead of halting on an unverifiable identity.
+        bot, calls = self._bot()
+        trade = {
+            "trade_key": "BTC/USDT",
+            "symbol": "BTC/USDT",
+            "side": "BUY",
+            "entry": 100.0,
+            "amount": 10.0,
+            "sl": 99.5,
+            "status": "OPEN",
+            "sl_exchange_order_id": "sl-other",
+            "sl_client_order_id": "BOT-RECORDED",
+        }
+        bot.active_trades["BTC/USDT"] = trade
+        external = {
+            "id": "sl-manual",
+            "type": "STOP_MARKET",
+            "side": "sell",
+            "reduceOnly": True,
+            "amount": 10.0,
+            "stopPrice": 96.0,
+            "clientOrderId": "USER-COID",
+        }
+        bot.execution.fetch_positions = lambda: [POS[0]]
+        bot.execution.fetch_order_by_client_id = MagicMock()
+        info = {"symbol": "BTC/USDT", "side": "BUY", "entry": 100.0, "amount": 10.0}
+
+        def _classify(*_args, **_kwargs):
+            bot.active_trades.pop("BTC/USDT", None)
+            return [], [external]
+
+        with patch("core.bot_wallet_sync._classify_adopted_stops", _classify):
+            _adopt_trade_protection(
+                bot, "BTC/USDT", "BTC/USDT", trade, info, plan=object()
+            )
+
+        bot.execution.fetch_order_by_client_id.assert_not_called()
+        self.assertEqual(calls, [])
+        self.assertFalse(bot.halt_system_active)
+        self.assertEqual(self._reasons(bot), [])
+        messages = [str(call.args[0]) for call in bot.log.call_args_list if call.args]
+        self.assertTrue(
+            any("protección parcial" in message for message in messages), messages
+        )
+
+    def test_existing_stop_skip_reconciles_only_a_provable_identity(self):
+        # The existing-stop skip site (the one T5c verification blocked on):
+        # an exchange order that carries a coid the bot knows is STILL not
+        # provable provenance, because the recorded exchange id names a
+        # different order. Reverting this site to its T5b shape
+        # (`_order_client_id(existing_sl) or pending_coid`) would cancel by the
+        # exchange's own coid instead of failing closed here.
+        bot, calls = self._bot()
+        bot.execution.exchange = SimpleNamespace(
+            markets={
+                "BTC/USDT": {
+                    "info": {
+                        "filters": [{"filterType": "PRICE_FILTER", "tickSize": "0.01"}]
+                    }
+                }
+            }
+        )
+        trade = {
+            "trade_key": "BTC/USDT",
+            "symbol": "BTC/USDT",
+            "side": "BUY",
+            "entry": 100.0,
+            "amount": 10.0,
+            "sl": 99.5,
+            "status": "OPEN",
+            "sl_exchange_order_id": "sl-old",
+            "sl_client_order_id": "BOT-RECORDED",
+        }
+        # A different record owns the key, so the guarded persist skips.
+        bot.active_trades["BTC/USDT"] = {
+            "trade_key": "BTC/USDT",
+            "status": "CLOSING_INITIATED",
+        }
+        replacement = {
+            "id": "sl-replacement",
+            "symbol": "BTC/USDT",
+            "type": "STOP_MARKET",
+            "side": "sell",
+            "reduceOnly": True,
+            "amount": 10.0,
+            "stopPrice": 99.5,
+            "clientOrderId": "BOT-RECORDED",
+        }
+        bot.execution.fetch_open_orders = lambda _symbol=None: [dict(replacement)]
+        bot.execution.fetch_order_by_client_id = MagicMock(
+            return_value={**replacement, "status": "open"}
+        )
+        info = {"symbol": "BTC/USDT", "side": "BUY", "entry": 100.0, "amount": 10.0}
+
+        _ensure_hard_sl_attached(bot, "BTC/USDT", trade, info, trade_key="BTC/USDT")
+
+        bot.execution.fetch_order_by_client_id.assert_not_called()
+        self.assertEqual(calls, [])
+        self.assertTrue(bot.halt_system_active)
+        self.assertIn("ORPHAN_INFLIGHT_STOP_IDENTITY_UNVERIFIED", self._reasons(bot))
 
 
 if __name__ == "__main__":

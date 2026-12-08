@@ -970,7 +970,12 @@ def reconcile_bootstrap_state(bot):
                 adopted_trade["adoption_risk_budget_exceeded"] = True
 
             def _retain_existing_stop(stop, adopted_trade=adopted_trade):
-                """Record an existing verified stop as THE protection (S3)."""
+                """Record an existing verified stop as THE protection (S3).
+
+                Returns False when another record already occupies the key: that
+                conflict is recorded visibly and only this adoption is skipped
+                (R1-bootstrap-conflict-skip, R2-002).
+                """
                 stop_over = adoption_over_budget(
                     risk_plan,
                     stop,
@@ -999,17 +1004,38 @@ def reconcile_bootstrap_state(bot):
                 # order, T5a discipline), checked before the write: the record
                 # and its persisted row appear together, and a concurrent
                 # writer is never overwritten.
+                conflict = None
                 with bot.lock:
                     existing = bot.active_trades.get(trade_key)
                     if existing is not None and existing is not adopted_trade:
-                        bot.log(
-                            f"↩️ {symbol}: otro registro ya ocupa {trade_key}; "
-                            "no se sobrescribe el stop retenido."
-                        )
-                        return
-                    bot.active_trades[trade_key] = adopted_trade
+                        conflict = {
+                            "symbol": symbol,
+                            "trade_key": trade_key,
+                            "existing_status": str(
+                                (existing or {}).get("status") or ""
+                            ),
+                            "retained_stop_id": str(stop.get("id") or ""),
+                        }
+                    else:
+                        bot.active_trades[trade_key] = adopted_trade
+                        with bot.db_lock:
+                            bot.brain.save_active_trade_state(trade_key, adopted_trade)
+                if conflict is not None:
+                    # Skip only the occupied record, visibly: the existing record
+                    # already tracks that exposure, so the pass continues and
+                    # nothing is silently counted as adopted (R1/R2-002).
                     with bot.db_lock:
-                        bot.brain.save_active_trade_state(trade_key, adopted_trade)
+                        bot.brain.save_error_snapshot(
+                            symbol, "BOOTSTRAP_ADOPTION_KEY_CONFLICT", conflict
+                        )
+                    append_execution_event(
+                        bot, "BOOTSTRAP_ADOPTION_KEY_CONFLICT", conflict
+                    )
+                    bot.log(
+                        f"↩️ {symbol}: otro registro ya ocupa {trade_key}; "
+                        "se omite solo esta adopción (conflicto visible)."
+                    )
+                    return False
                 if stop_over:
                     halt_adoption_risk_budget(
                         bot,
@@ -1025,12 +1051,13 @@ def reconcile_bootstrap_state(bot):
                             retained_trigger=adoption_stop_trigger(stop),
                         ),
                     )
+                return True
 
             if retained_stop:
                 # Existing verifiable protection is at least as protective as the
                 # budget target: retain it instead of replacing it.
-                _retain_existing_stop(retained_stop)
-                adopted += 1
+                if _retain_existing_stop(retained_stop):
+                    adopted += 1
                 continue
             # A rejected or unverified replacement must never discard an
             # independently verified full-coverage stop that is still in the book.
@@ -1149,8 +1176,8 @@ def reconcile_bootstrap_state(bot):
                     )
 
             if keep_fallback and fallback_stop is not None:
-                _retain_existing_stop(fallback_stop)
-                adopted += 1
+                if _retain_existing_stop(fallback_stop):
+                    adopted += 1
                 continue
             if over_budget:
                 halt_adoption_risk_budget(

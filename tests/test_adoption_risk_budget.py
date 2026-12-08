@@ -16,6 +16,7 @@ from config import Config
 from core.bot_wallet_sync import _adoption_boundary_open, sync_wallet
 from core.config.operational import OperationalConfig
 from core.reconciliation import plan_adoption_stop, reconcile_bootstrap_state
+from core.time_utils import monotonic_now
 
 # Pinned financial inputs for every test in this module (never the local .env).
 RISK_FRACTION = 0.005  # 0.5% of balance
@@ -1288,6 +1289,48 @@ class PlanAdoptionStopBoundaryTest(_BudgetTestBase):
         # 100 - 5 / 10.07 = 99.5035: the next grid price at or above it.
         self.assertAlmostEqual(plan["target_stop"], 99.6, places=9)
         self.assertLessEqual(plan["nominal_risk_usd"], BUDGET_USD + 1e-9)
+
+
+class WalletTriggerReferenceTest(_BudgetTestBase):
+    """T6/R1-markprice-not-exchange-trigger-reference.
+
+    A STOP_MARKET triggers on the last traded price, so the wallet's crossing
+    check must use that same reference: the live ticker close when it is fresh,
+    else the mark price already present in the position payload.
+    """
+
+    _wallet_bot = WalletAdoptionRiskBudgetTest._wallet_bot
+
+    def _run(self, bot):
+        with patch(
+            "core.bot_wallet_sync.plan_adoption_stop", wraps=plan_adoption_stop
+        ) as spy:
+            sync_wallet(bot)
+        return spy
+
+    def test_trigger_reference_prefers_the_live_last_price(self):
+        self._pin()
+        bot, _calls = self._wallet_bot(mark=100.0)
+        bot.price_lock = RLock()
+        bot.live_prices = {"BTCUSDT": 101.0}
+        bot.live_prices_ts = {"BTCUSDT": monotonic_now()}
+
+        spy = self._run(bot)
+
+        self.assertEqual(spy.call_args.kwargs["reference_price"], 101.0)
+
+    def test_stale_or_missing_live_price_falls_back_to_the_mark(self):
+        for label, ts in (("stale", monotonic_now() - 120.0), ("absent", None)):
+            with self.subTest(label):
+                self._pin()
+                bot, _calls = self._wallet_bot(mark=100.0)
+                bot.price_lock = RLock()
+                bot.live_prices = {} if ts is None else {"BTCUSDT": 101.0}
+                bot.live_prices_ts = {} if ts is None else {"BTCUSDT": ts}
+
+                spy = self._run(bot)
+
+                self.assertEqual(spy.call_args.kwargs["reference_price"], 100.0)
 
 
 if __name__ == "__main__":
