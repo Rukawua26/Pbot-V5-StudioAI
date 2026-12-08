@@ -104,7 +104,7 @@ El flujo de procesamiento opera como una tubería determinista desacoplada, gara
 
 ## 🖥️ Dashboard Institucional & 3-TF Cockpit
 
-El bot incluye una consola interactiva web ligera servida por **FastAPI** (`tools/dashboard_api_server.py`) o **Node.js** (`server.js`):
+El bot incluye una consola interactiva web ligera servida por **FastAPI** (`tools/dashboard_api_server.py`):
 
 ```text
 ┌────────────────────────────────────────────────────────────────────────────────────────┐
@@ -185,8 +185,6 @@ cp .env.example .env
 # Opción B: Servidor API Dashboard (Production FastAPI)
 SNIPER_DISABLE_FILE_TELEMETRY=1 ./.venv/bin/python tools/dashboard_api_server.py
 
-# Opción C: Servidor Dashboard Node.js (Dev / Demo)
-node server.js
 ```
 
 ---

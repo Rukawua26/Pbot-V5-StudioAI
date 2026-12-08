@@ -286,7 +286,7 @@
             renderConfigGrid();
         }
 
-        // S8: no existe POST /config/env/toggle (solo server.js). La configuracion
+        // S8: no existe POST /config/env/toggle (no existe en el backend FastAPI). La configuracion
         // se muestra en solo lectura: el dashboard no puede afirmar que conmuto
         // una variable que el backend no sabe escribir.
 

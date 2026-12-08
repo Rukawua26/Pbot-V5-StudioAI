@@ -16,7 +16,7 @@ second repository would have carried the same decisions with less history.
 
 | Item | Why it stays |
 | --- | --- |
-| `server.js` (1167 lines, 0 importers) | `package.json` declares it **DEMO / SIMULATOR ONLY, not connected to the trading bot**, with its own `npm run demo`; `runtime-safety-full.md` M6 already disabled `npm start`. Deleting it removes a demo, so it is a product call. |
+| ~~`server.js` (1167 lines, 0 importers)~~ | **Removed on 2026-12-08 by explicit decision**: it was a demo created to show a client, the bot never needed it, and the real backend is the FastAPI server. `server.js`, `package.json`, `package-lock.json` and the tracked README section are gone. |
 | `config.py` (7-line shim) | Imported by **99 files** (`from config import` × 106 lines). Renaming is large mechanical churn with no behaviour gain. |
 | 19 `default-false` flags | Read by the runtime (`TTF_REAL_ENABLED`, `CVD_FILTER_ENABLED`, `CORRELATION_RISK_ENABLED`, …). Removing them changes behaviour; enabling them needs validation evidence, not cleanup. |
 | Genetic evolution batch/queue | In a live runtime path (`core/bot_app.py:346` → `core/bot_runtime.py:26`) even though it never fires. Removing it is a functional change with its own review. |

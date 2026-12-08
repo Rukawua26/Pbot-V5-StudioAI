@@ -2,7 +2,7 @@
 
 El dashboard se sirve como archivo estatico (S9), asi que el JS del cliente
 nombra las rutas por texto. Cuando una llamada apunta a una ruta que solo
-existe en `server.js`, el panel queda vacio sin error visible: el fetch falla y
+existe en el backend, el panel queda vacio sin error visible: el fetch falla y
 el `.catch` lo esconde. Estos tests convierten ese silencio en un fallo que
 nombra la ruta ofensora.
 
@@ -335,7 +335,7 @@ class DashboardClientContractTest(unittest.TestCase):
             dead,
             [],
             "El cliente llama rutas que la app FastAPI no registra "
-            "(solo existian en server.js). Corrige o elimina la llamada:\n"
+            "(no existen en el backend FastAPI). Corrige o elimina la llamada:\n"
             + "\n".join(dead),
         )
 
