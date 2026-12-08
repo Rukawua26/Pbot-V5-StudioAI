@@ -320,9 +320,12 @@ def _ticker_reference_degraded(bot, symbol: str) -> bool:
     (T8/R3-log-repeat, R1-degradation-log-race): True exactly once when
     ``symbol`` enters the degraded state, False while it stays degraded. A
     fresh price re-arms the latch via ``_ticker_reference_recovered``. The
-    set is cleared when it reaches the bounded size, so a long multi-symbol
-    outage cannot grow it without bound (T8/R4-001). Callers hold
-    ``bot.price_lock`` while calling this.
+    set is bounded at ``_TICKER_DEGRADED_SYMBOLS_MAX``: reaching the bound
+    evicts ONE arbitrary member instead of clearing the set
+    (T9/R1-latch-clear-relog, R3-002, R4-002, R2-001), so the other
+    latched symbols stay latched and silent; the single evicted symbol may
+    re-enter once and evict one more member. Callers hold ``bot.price_lock``
+    while calling this.
     """
     degraded = getattr(bot, "ticker_reference_degraded_symbols", None)
     if not isinstance(degraded, set):
@@ -331,7 +334,7 @@ def _ticker_reference_degraded(bot, symbol: str) -> bool:
     if symbol in degraded:
         return False
     if len(degraded) >= _TICKER_DEGRADED_SYMBOLS_MAX:
-        degraded.clear()
+        degraded.pop()
     degraded.add(symbol)
     return True
 
@@ -350,8 +353,12 @@ def _trigger_reference_price(bot, symbol: str, position) -> float | None:
     stop as crossed against markPrice rejects stops the exchange would honour
     (R1-markprice-not-exchange-trigger-reference). The live ticker stream
     already carries that last price; a stale entry is not a reference, so it
-    falls back to the mark price present in the fetched payload. The fallback
-    is latched per symbol: one line on entering the degraded state, silent
+    falls back to the mark price present in the fetched payload. Only
+    same-instrument keys are consulted: the symbol as given and the same
+    symbol with "/" removed; a settlement-stripped key is a different
+    (spot) instrument, so its price is never used and the mark is strictly
+    better (T9/R1-crossmarket-reference-still-used). The fallback is
+    latched per symbol: one line on entering the degraded state, silent
     while it stays degraded, re-armed when a fresh price is found again.
     """
     mark = reference_price_from_position(position)
@@ -370,31 +377,18 @@ def _trigger_reference_price(bot, symbol: str, position) -> float | None:
         )
     except (TypeError, ValueError):
         max_age = _WS_TICKER_MAX_AGE_DEFAULT_SECONDS
-    # Unified perpetual symbols look like "BTC/USDT:USDT": try the symbol as
-    # given and its slash-stripped form, plus both with any settlement suffix
-    # after ":" stripped, or the plain slash-stripped form matches nothing
-    # (R3-001/R4-liveprice-key-coverage).
+    # Only same-instrument keys are valid references: the symbol as given
+    # and the same symbol with "/" removed. The settlement-stripped forms
+    # ("BTC/USDT", "BTCUSDT" for "BTC/USDT:USDT") are a different, spot
+    # instrument and must not feed a perp trigger reference
+    # (T9/R1-crossmarket-reference-still-used; R3-001/R4-liveprice-key-coverage
+    # keep the slash-stripped same-instrument form).
     raw_symbol = str(symbol or "")
-    base_symbol = raw_symbol.split(":", 1)[0]
     keys = []
-    for candidate in (
-        raw_symbol,
-        raw_symbol.replace("/", ""),
-        base_symbol,
-        base_symbol.replace("/", ""),
-    ):
+    for candidate in (raw_symbol, raw_symbol.replace("/", "")):
         if candidate and candidate not in keys:
             keys.append(candidate)
-    # Keys that dropped the settlement suffix of a settlement-suffixed symbol:
-    # a fresh hit there is a cross-instrument (spot) reference and must be
-    # observable (T8/R1-crossmarket-ticker-fallback).
-    settlement_stripped_keys = (
-        frozenset((base_symbol, base_symbol.replace("/", "")))
-        if ":" in raw_symbol
-        else frozenset()
-    )
     fresh_price = None
-    fresh_key = ""
     degraded_entered = False
     with lock:
         prices = getattr(bot, "live_prices", None) or {}
@@ -417,7 +411,7 @@ def _trigger_reference_price(bot, symbol: str, position) -> float | None:
                 # clock) is untrusted and fails closed (R4-stamp-clock-assumption).
                 age = monotonic_now() - stamp
                 if price > 0 and stamp > 0 and 0.0 <= age <= max_age:
-                    fresh_price, fresh_key = price, key
+                    fresh_price = price
                     # Re-arm the latch: this symbol found a fresh price.
                     _ticker_reference_recovered(bot, symbol)
                     break
@@ -426,12 +420,6 @@ def _trigger_reference_price(bot, symbol: str, position) -> float | None:
                 # freshness window: latch the degradation state transition.
                 degraded_entered = _ticker_reference_degraded(bot, symbol)
     if fresh_price is not None:
-        if fresh_key in settlement_stripped_keys:
-            bot.log(
-                f"⚠️ {symbol}: precio fresco tomado de la clave {fresh_key} "
-                "(sufijo de settlement descartado); posible referencia "
-                "cross-instrumento."
-            )
         return fresh_price
     if degraded_entered:
         # Latched to the state transition: once per symbol when it enters the

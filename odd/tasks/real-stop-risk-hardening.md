@@ -178,7 +178,9 @@ Keep each behavior in its own tested and independently verified work-unit commit
   re-arm as its own transition event); `R1-crossmarket-reference-still-used` (the settlement-stripped
   spot key is still ACCEPTED as a perp trigger reference, only made visible — a pre-existing
   exposure now surfaced, so the decision to accept or reject it is still open).
-  Commit: pending. Risk: item 2.
+  Commit: pending - IMPLEMENTED (L36): cross-instrument references REJECTED (same-instrument keys only,
+  the position mark is the right fallback), cross-instrument notice deleted, latch evicts one entry.
+  Risk: item 2.
 
 - T5: S2/S3/S5/S6/S9, route bounded worker per unit (sequential: T5a and T5c share
   `core/bot_wallet_sync.py`) + independent verifier + native review per commit, commit: pending -
@@ -909,3 +911,20 @@ Keep each behavior in its own tested and independently verified work-unit commit
   a decision still open: a settlement-stripped spot key is accepted as a perp trigger reference, now
   visible instead of silent. Implementation before review: worker completed with RED first (4
   observed failures), five focused suites 173 tests OK, ruff check/format and mypy 139 files RC0.
+- L36: T9 implemented and decided in one unit (`core/bot_wallet_sync.py` plus one test file; 92
+  inserted lines, 3 inverted tests). DECISION on `R1-crossmarket-reference-still-used`: a
+  settlement-stripped key is a different instrument, so it is never used as a trigger reference.
+  `_trigger_reference_price` now consults only the symbol as given and the same symbol with "/"
+  removed; the `settlement_stripped_keys` set and the cross-instrument notice are deleted, which
+  closes `R3-001`/`R4-001` by removal rather than by latching a symptom, and the fallback to the
+  position's own `markPrice` is strictly the right instrument. Latch bound: reaching
+  `_TICKER_DEGRADED_SYMBOLS_MAX` now evicts ONE arbitrary member (`set.pop()`) instead of clearing
+  the set, so the other latched symbols stay latched and silent while the bound still holds; the
+  docstring states that contract including the single possible re-entry after an eviction
+  (`R1-latch-clear-relog`, `R3-002`, `R4-002`, `R2-001`). The three tests that pinned the old
+  behavior were inverted, not deleted: different-instrument keys are rejected with the mark
+  returned and no cross-instrument line, and the latch keeps 999 symbols latched through an
+  eviction. RED observed: `101.0 != 100.0` twice and `0 != 999`. GREEN: five focused suites 173
+  tests OK; ruff check/format RC0 (304 files); mypy 139 files RC0. This intentionally reverses the
+  T7 cross-instrument visibility in favor of rejecting the other instrument, which is the safer
+  rule for a REAL protective stop reference. Independent verification, commit and review pending.
