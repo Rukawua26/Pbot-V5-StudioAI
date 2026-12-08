@@ -168,6 +168,18 @@ Keep each behavior in its own tested and independently verified work-unit commit
   shared-constant and helper-extraction items have no observable behavior to reverse).
   Risk: item 2.
 
+- T9: non-blocking advisories from native review `review-52280e87d788e9fd` of `9c99183` (approved on
+  all four lenses; separate later work, never a reason to re-run that review):
+  `R3-001`/`R4-001` (the cross-instrument notice added in this unit is emitted on EVERY successful
+  call, not latched like the degradation line — it reintroduces exactly the per-call repeat the same
+  unit removed elsewhere); `R1-latch-clear-relog`/`R3-002`/`R4-002`/`R2-001` (reaching the
+  1000-symbol bound clears the whole latch set, so every still-degraded symbol re-emits one line and
+  the documented exactly-once contract becomes misleading: evict one entry, or record the mass
+  re-arm as its own transition event); `R1-crossmarket-reference-still-used` (the settlement-stripped
+  spot key is still ACCEPTED as a perp trigger reference, only made visible — a pre-existing
+  exposure now surfaced, so the decision to accept or reject it is still open).
+  Commit: pending. Risk: item 2.
+
 - T5: S2/S3/S5/S6/S9, route bounded worker per unit (sequential: T5a and T5c share
   `core/bot_wallet_sync.py`) + independent verifier + native review per commit, commit: pending -
   OPEN. Close the seven corroborated findings of native review `review-1fe29cf2ee213de2` on
@@ -887,3 +899,13 @@ Keep each behavior in its own tested and independently verified work-unit commit
   tests OK; ruff check/format RC0 (304 files); mypy 139 files RC0. Independent verification and
   commit pending. Out-of-scope note for a later item: `core/bot_cycles.py` repeats the same 15.0
   literal and was left untouched by design (outside this unit's surfaces).
+- L35: T8 committed as `9c99183` and natively reviewed: lineage `review-52280e87d788e9fd`, tier high,
+  four lenses, reviewers glm-5.3 / glm-5.3-flash / deepseek-v4.1-flash / glm-5.3-flash, all
+  `stopReason: stop`, cost about US$0.05, approved, acknowledgement burned the authority. Seven
+  non-blocking advisories admitted and opened as T9. The two that matter: the cross-instrument notice
+  is per-call rather than latched (same defect class this unit fixed for the degradation line), and
+  the bounded latch clears wholesale on eviction, which re-logs every still-degraded symbol. Both are
+  observability churn only; neither changes a returned price or an enforcement decision. The third is
+  a decision still open: a settlement-stripped spot key is accepted as a perp trigger reference, now
+  visible instead of silent. Implementation before review: worker completed with RED first (4
+  observed failures), five focused suites 173 tests OK, ruff check/format and mypy 139 files RC0.
