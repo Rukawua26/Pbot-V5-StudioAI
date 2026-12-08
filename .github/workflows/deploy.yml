@@ -12,8 +12,6 @@ on:
         required: true
         type: boolean
         default: true
-  push:
-    branches: [main, master]
 
 concurrency:
   group: deploy-vps
