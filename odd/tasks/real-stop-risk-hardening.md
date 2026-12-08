@@ -152,6 +152,20 @@ Keep each behavior in its own tested and independently verified work-unit commit
   unit (4 RED failures before the fix; the docstring one has no observable behavior to reverse).
   Risk: item 2.
 
+- T8: non-blocking advisories from native review `review-0a3bb3afcc81b98a` of `f528816` (approved on
+  all four lenses; separate later work, never a reason to re-run that review):
+  `R1-crossmarket-ticker-fallback` (the suffix-stripped key forms let a settlement-suffixed perp
+  consume a spot ticker key when the suffixed keys are absent or stale; bounded by exact keys first,
+  freshness and the mark fallback, but the instrument mismatch is new);
+  `R1-degradation-log-race`/`R3-log-repeat`/`R4-001` (the degradation line is unthrottled and gates
+  on the map after the lock is released, so a hot loop can emit it per call during an outage);
+  `R2-001` (a zero freshness window still accepts `age == 0.0`, so the documented "nothing is fresh"
+  is not enforced at the boundary); `R2-002` (the conflict path duplicates the non-conflict halt
+  call, inviting drift); `R2-003` (the 15.0 default is repeated in the fallback and the handler);
+  `R3-conflict-skip-coverage` (the false branch of the conflict halt relies on pre-existing tests
+  rather than an explicit new assertion).
+  Commit: pending. Risk: item 2.
+
 - T5: S2/S3/S5/S6/S9, route bounded worker per unit (sequential: T5a and T5c share
   `core/bot_wallet_sync.py`) + independent verifier + native review per commit, commit: pending -
   OPEN. Close the seven corroborated findings of native review `review-1fe29cf2ee213de2` on
@@ -843,3 +857,14 @@ Keep each behavior in its own tested and independently verified work-unit commit
   `101.0 != 100.0`; conflict over-budget `False is not true`. GREEN: `T6ReviewFollowUpTest` +
   `BootstrapAdoptionConflictTest` 11 tests OK; five focused suites 25/44/54/31/13 OK; ruff check and
   ruff format RC0 (304 files); mypy 139 files RC0. Independent verification and commit pending.
+- L33: T7 committed as `f528816` and natively reviewed: lineage `review-0a3bb3afcc81b98a`, tier
+  high, four lenses, reviewers glm-5.3 / glm-5.3-flash / deepseek-v4.1-flash / glm-5.3-flash, all
+  `stopReason: stop`, cost about US$0.14, approved, acknowledgement burned the authority. One
+  transport incident on the way: the first relay died with `terminated: read ETIMEDOUT` on the
+  resilience reviewer after 246 s with 0 admitted slots; fresh STATUS reoffered the same four
+  bindings and a single resubmission completed all four, exactly the documented recovery (fresh
+  STATUS, only reoffered bindings, never a replay). Eight non-blocking advisories were admitted and
+  opened as T8. Before the review: independent verification PASSed all five behaviors by reversal
+  (conflict halt, key forms, zero window, negative age, degradation log) and found the one gap it
+  left, "no log when the live map is empty", which is now pinned by
+  `test_no_degradation_log_when_the_live_map_is_empty` and fails under `if prices:` -> `if True:`.
