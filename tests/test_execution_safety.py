@@ -7,7 +7,12 @@ as protection, even when truthy, to honor "no real position without HARD SL".
 
 import unittest
 
-from core.execution_safety import hard_sl_ack_looks_valid, sl_side_for_trade_side
+from core.execution_safety import (
+    hard_sl_ack_looks_valid,
+    hard_sl_protective_order,
+    hard_sl_trigger_adequate,
+    sl_side_for_trade_side,
+)
 
 
 def _valid_ack(symbol="BTC/USDT", sl_side="sell", amount=0.5) -> dict:
@@ -425,6 +430,461 @@ class HardSlTriggerValidationTest(unittest.TestCase):
         service._call_exchange_account.return_value = {"last": 0}
         ExecutionService._close_position_chase(service, "BTC/USDT", "BUY", 0.5)
         service.cancel_order.assert_called_once_with("BTC/USDT", "entry")
+
+
+class HardSlTriggerAdequateMatrixTest(unittest.TestCase):
+    """T1 Phase A: bounded, deterministic matrix for `hard_sl_trigger_adequate`.
+
+    Direct public-interface calls: no network, no clock, no randomness. Each
+    row pins the observable verdict (ok, reason) of the pure trigger-coverage
+    rule shared by `_hard_sl_order_covers_trade`, the adoption classifier and
+    the guardian amendment path.
+    """
+
+    _MATRIX = [
+        # Adequate: exact level, one tick off, float noise, tighter (both sides).
+        ("buy_exact_at_sl", {"stopPrice": 100.0}, "sell", 100.0, 0.1, (True, "")),
+        (
+            "buy_one_tick_below_is_adequate",
+            {"stopPrice": 99.9},
+            "sell",
+            100.0,
+            0.1,
+            (True, ""),
+        ),
+        (
+            "buy_one_tick_below_plus_repr_noise",
+            {"stopPrice": 99.9 - 1e-12},
+            "sell",
+            100.0,
+            0.1,
+            (True, ""),
+        ),
+        (
+            "buy_tighter_trailing_stop",
+            {"stopPrice": 100.5},
+            "sell",
+            100.0,
+            0.1,
+            (True, ""),
+        ),
+        ("sell_exact_at_sl", {"stopPrice": 100.0}, "buy", 100.0, 0.1, (True, "")),
+        (
+            "sell_one_tick_above_is_adequate",
+            {"stopPrice": 100.1},
+            "buy",
+            100.0,
+            0.1,
+            (True, ""),
+        ),
+        (
+            "sell_one_tick_above_plus_repr_noise",
+            {"stopPrice": 100.1 + 1e-12},
+            "buy",
+            100.0,
+            0.1,
+            (True, ""),
+        ),
+        (
+            "sell_tighter_trailing_stop",
+            {"stopPrice": 99.5},
+            "buy",
+            100.0,
+            0.1,
+            (True, ""),
+        ),
+        # Rejected: laxer than one tick, or a real distance disguised as noise.
+        (
+            "buy_one_tick_below_plus_real_distance",
+            {"stopPrice": 99.9 - 1e-6},
+            "sell",
+            100.0,
+            0.1,
+            (False, "HARD_SL_TRIGGER_TOO_WEAK"),
+        ),
+        (
+            "buy_laxer_beyond_one_tick",
+            {"stopPrice": 99.5},
+            "sell",
+            100.0,
+            0.1,
+            (False, "HARD_SL_TRIGGER_TOO_WEAK"),
+        ),
+        (
+            "sell_one_tick_above_plus_real_distance",
+            {"stopPrice": 100.1 + 1e-6},
+            "buy",
+            100.0,
+            0.1,
+            (False, "HARD_SL_TRIGGER_TOO_WEAK"),
+        ),
+        (
+            "sell_laxer_beyond_one_tick",
+            {"stopPrice": 100.5},
+            "buy",
+            100.0,
+            0.1,
+            (False, "HARD_SL_TRIGGER_TOO_WEAK"),
+        ),
+        # Unknown tick metadata means a strict (fail-closed) comparison.
+        (
+            "strict_comparison_without_tick_metadata",
+            {"stopPrice": 99.999999},
+            "sell",
+            100.0,
+            0.0,
+            (False, "HARD_SL_TRIGGER_TOO_WEAK"),
+        ),
+        (
+            "exact_passes_without_tick_metadata",
+            {"stopPrice": 100.0},
+            "sell",
+            100.0,
+            0.0,
+            (True, ""),
+        ),
+        # Rejected: unusable trigger data is never proof of coverage.
+        (
+            "missing_trigger_fields",
+            {},
+            "sell",
+            100.0,
+            0.1,
+            (False, "HARD_SL_TRIGGER_MISSING"),
+        ),
+        (
+            "generic_price_is_not_a_trigger",
+            {"price": 100.0},
+            "sell",
+            100.0,
+            0.1,
+            (False, "HARD_SL_TRIGGER_MISSING"),
+        ),
+        (
+            "zero_trigger",
+            {"stopPrice": 0},
+            "sell",
+            100.0,
+            0.1,
+            (False, "HARD_SL_TRIGGER_INVALID"),
+        ),
+        (
+            "negative_trigger",
+            {"stopPrice": -100.0},
+            "sell",
+            100.0,
+            0.1,
+            (False, "HARD_SL_TRIGGER_INVALID"),
+        ),
+        (
+            "nan_trigger",
+            {"stopPrice": "NaN"},
+            "sell",
+            100.0,
+            0.1,
+            (False, "HARD_SL_TRIGGER_INVALID"),
+        ),
+        (
+            "infinity_trigger",
+            {"triggerPrice": "Infinity"},
+            "sell",
+            100.0,
+            0.1,
+            (False, "HARD_SL_TRIGGER_INVALID"),
+        ),
+        (
+            "boolean_trigger",
+            {"stopPrice": True},
+            "sell",
+            100.0,
+            0.1,
+            (False, "HARD_SL_TRIGGER_INVALID"),
+        ),
+        # All present trigger fields must agree exactly, even within one tick.
+        (
+            "contradictory_top_level_fields",
+            {"triggerPrice": 100.0, "stopPrice": "100.01"},
+            "sell",
+            100.0,
+            0.1,
+            (False, "HARD_SL_TRIGGER_CONTRADICTORY"),
+        ),
+        (
+            "contradictory_top_level_vs_info",
+            {"triggerPrice": 100.0, "info": {"stopPrice": "99"}},
+            "sell",
+            100.0,
+            0.1,
+            (False, "HARD_SL_TRIGGER_CONTRADICTORY"),
+        ),
+        # Accepted sources: normalized top level and raw `info` are both read.
+        (
+            "top_level_triggerPrice",
+            {"triggerPrice": "100.0"},
+            "sell",
+            100.0,
+            0.1,
+            (True, ""),
+        ),
+        ("top_level_stopPrice", {"stopPrice": 100}, "sell", 100.0, 0.1, (True, "")),
+        (
+            "info_triggerPrice",
+            {"info": {"triggerPrice": "100"}},
+            "sell",
+            100.0,
+            0.1,
+            (True, ""),
+        ),
+        (
+            "info_stopPrice",
+            {"info": {"stopPrice": 100.0}},
+            "sell",
+            100.0,
+            0.1,
+            (True, ""),
+        ),
+        (
+            "top_and_info_agree",
+            {"triggerPrice": 100, "info": {"stopPrice": "100.0"}},
+            "sell",
+            100.0,
+            0.1,
+            (True, ""),
+        ),
+        # Unusable caller inputs fail closed before any comparison.
+        (
+            "invalid_target_none",
+            {"stopPrice": 100.0},
+            "sell",
+            None,
+            0.1,
+            (False, "HARD_SL_EXPECTED_STOP_INVALID"),
+        ),
+        (
+            "invalid_target_zero",
+            {"stopPrice": 100.0},
+            "sell",
+            0,
+            0.1,
+            (False, "HARD_SL_EXPECTED_STOP_INVALID"),
+        ),
+        (
+            "invalid_target_negative",
+            {"stopPrice": 100.0},
+            "sell",
+            -100.0,
+            0.1,
+            (False, "HARD_SL_EXPECTED_STOP_INVALID"),
+        ),
+        (
+            "invalid_target_nan",
+            {"stopPrice": 100.0},
+            "sell",
+            "NaN",
+            0.1,
+            (False, "HARD_SL_EXPECTED_STOP_INVALID"),
+        ),
+        (
+            "invalid_tick_negative",
+            {"stopPrice": 99.9},
+            "sell",
+            100.0,
+            -0.1,
+            (False, "HARD_SL_PRICE_TICK_INVALID"),
+        ),
+        (
+            "invalid_tick_bool",
+            {"stopPrice": 99.9},
+            "sell",
+            100.0,
+            True,
+            (False, "HARD_SL_PRICE_TICK_INVALID"),
+        ),
+        (
+            "invalid_tick_nan",
+            {"stopPrice": 99.9},
+            "sell",
+            100.0,
+            "NaN",
+            (False, "HARD_SL_PRICE_TICK_INVALID"),
+        ),
+        (
+            "invalid_side_empty",
+            {"stopPrice": 100.0},
+            "",
+            100.0,
+            0.1,
+            (False, "HARD_SL_EXPECTED_SIDE_INVALID"),
+        ),
+        (
+            "invalid_side_unknown",
+            {"stopPrice": 100.0},
+            "hold",
+            100.0,
+            0.1,
+            (False, "HARD_SL_EXPECTED_SIDE_INVALID"),
+        ),
+        (
+            "order_not_a_dict",
+            None,
+            "sell",
+            100.0,
+            0.1,
+            (False, "HARD_SL_TRIGGER_MISSING"),
+        ),
+        (
+            "string_tick_is_parsed",
+            {"stopPrice": 99.9},
+            "sell",
+            100.0,
+            "0.1",
+            (True, ""),
+        ),
+    ]
+
+    def test_trigger_coverage_matrix(self):
+        for name, order, side, target, tick, expected in self._MATRIX:
+            with self.subTest(case=name):
+                self.assertEqual(
+                    hard_sl_trigger_adequate(
+                        order,
+                        expected_sl_side=side,
+                        expected_stop_price=target,
+                        price_tick=tick,
+                    ),
+                    expected,
+                )
+
+
+class HardSlProtectiveCoverageMatrixTest(unittest.TestCase):
+    """T1 Phase A: bounded, deterministic matrix for `hard_sl_protective_order`.
+
+    The structural predicate used to RETAIN stops during emergency closing:
+    only a reduce-only STOP_MARKET on the opposite side counts, regardless of
+    trigger proof. `closePosition` and order identity are NOT part of the pure
+    rule: a closePosition stop is still protective here, and a contradicting
+    exchange id / clientOrderId stays structural-only at this level. The
+    identity binding is the consumer's rule, pinned in Phase B
+    (tests/test_adoption_guard_boundaries.py).
+    """
+
+    def _order(self, **kw):
+        base = {
+            "id": "sl-1",
+            "clientOrderId": "COID-1",
+            "type": "STOP_MARKET",
+            "side": "sell",
+            "reduceOnly": True,
+            "amount": 1.0,
+        }
+        base.update(kw)
+        return base
+
+    def test_structural_coverage_matrix(self):
+        buy = {"side": "BUY"}
+        sell = {"side": "SELL"}
+        rows = [
+            ("buy_trade_requires_sell_stop", self._order(), buy, True),
+            ("sell_trade_requires_buy_stop", self._order(side="buy"), sell, True),
+            ("lowercase_trade_side", self._order(), {"side": "buy"}, True),
+            ("same_side_as_buy_trade", self._order(side="buy"), buy, False),
+            ("same_side_as_sell_trade", self._order(side="sell"), sell, False),
+            (
+                "stop_limit_is_not_protection",
+                self._order(type="STOP_LIMIT"),
+                buy,
+                False,
+            ),
+            (
+                "trailing_stop_market_is_not_protection",
+                self._order(type="TRAILING_STOP_MARKET"),
+                buy,
+                False,
+            ),
+            ("plain_stop_is_not_protection", self._order(type="STOP"), buy, False),
+            (
+                "type_in_info_is_read",
+                self._order(type=None, info={"type": "STOP_MARKET"}),
+                buy,
+                True,
+            ),
+            ("missing_type", self._order(type=None), buy, False),
+            ("reduce_only_false", self._order(reduceOnly=False), buy, False),
+            ("reduce_only_missing", self._order(reduceOnly=None), buy, False),
+            ("reduce_only_string_true", self._order(reduceOnly="true"), buy, True),
+            ("reduce_only_string_one", self._order(reduceOnly="1"), buy, True),
+            ("reduce_only_string_false", self._order(reduceOnly="false"), buy, False),
+            (
+                "close_position_true_still_counts",
+                self._order(closePosition=True),
+                buy,
+                True,
+            ),
+            ("missing_trade_side", self._order(), {}, False),
+            ("unknown_trade_side", self._order(), {"side": "HOLD"}, False),
+            (
+                # Phase A matrix item: a known id/clientOrderId that
+                # contradicts the trade's recorded identity stays ACCEPTED at
+                # the pure structural level; only the consumer binds identity.
+                "foreign_identity_is_still_structural",
+                self._order(id="sl-foreign", clientOrderId="EXT-OTHER"),
+                {
+                    "side": "BUY",
+                    "sl_exchange_order_id": "sl-own",
+                    "sl_client_order_id": "SL_OWN",
+                },
+                True,
+            ),
+            ("order_not_a_dict", None, buy, False),
+            ("trade_not_a_dict", self._order(), "trade", False),
+        ]
+        for name, order, trade, expected in rows:
+            with self.subTest(case=name):
+                self.assertEqual(hard_sl_protective_order(order, trade), expected)
+
+
+class EmergencyCloseRetentionWithExplicitMarketPriceTest(unittest.TestCase):
+    """T1: emergency closing retains every protective stop, never cancelling it.
+
+    Deterministic fixture: an explicit ticker price (100.0) and amount (0.5), a
+    faked chase (no clock-dependent outcome). Protective orders — covering,
+    missing-trigger or weak-trigger alike — survive the emergency close;
+    non-protective orders are the only ones cancelled.
+    """
+
+    def test_chase_at_explicit_price_retains_protective_stops(self):
+        from unittest.mock import MagicMock, patch
+
+        from core.execution_service import ExecutionService
+
+        service = MagicMock(spec=ExecutionService)
+        service.fetch_open_orders.return_value = [
+            dict(_valid_ack(), id="sl-covering", stopPrice=99.0),
+            dict(_valid_ack(), id="sl-missing-trigger"),
+            dict(_valid_ack(), id="sl-weak-trigger", stopPrice=1),
+            dict(_valid_ack(), id="sl-not-reduce-only", info={"reduceOnly": False}),
+            dict(_valid_ack(), id="sl-wrong-side", side="buy"),
+            {"id": "entry", "type": "limit", "side": "buy"},
+        ]
+        service._call_exchange_account.return_value = {"last": 100.0}
+        chased = []
+
+        def _chase(_service, symbol, exit_side, amount, price, params, label):
+            chased.append((symbol, exit_side, amount, price))
+            return {"exit_state": "FILLED", "id": "chase-1"}
+
+        with patch(
+            "core.execution_service._execute_chase_limit_steps", side_effect=_chase
+        ):
+            result = ExecutionService._close_position_chase(
+                service, "BTC/USDT", "BUY", 0.5
+            )
+        cancelled = [call.args[1] for call in service.cancel_order.call_args_list]
+        self.assertEqual(cancelled, ["sl-not-reduce-only", "sl-wrong-side", "entry"])
+        for retained in ("sl-covering", "sl-missing-trigger", "sl-weak-trigger"):
+            self.assertNotIn(retained, cancelled)
+        self.assertEqual(chased, [("BTC/USDT", "sell", 0.5, 100.0)])
+        self.assertEqual(result, {"exit_state": "FILLED", "id": "chase-1"})
 
 
 if __name__ == "__main__":

@@ -9,12 +9,20 @@ from core.bot_wallet_sync import (
     _adopt_trade_protection,
     _adoption_boundary_open,
     _ensure_hard_sl_attached,
+    _find_verified_hard_sl_order,
+    _hard_sl_order_covers_trade,
     _provable_orphan_client_id,
     _reconcile_orphan_stop_after_close,
     _trigger_reference_price,
     classify_adoption_stops,
     sync_wallet,
 )
+from core.execution_safety import (
+    hard_sl_protective_order,
+    hard_sl_trigger_adequate,
+    sl_side_for_trade_side,
+)
+from core.reconciliation import most_protective_verified_stop
 from core.config.operational import OperationalConfig
 from core.time_utils import monotonic_now
 
@@ -1197,6 +1205,473 @@ class T6ReviewFollowUpTest(unittest.TestCase):
             self.assertFalse(
                 any("settlement" in message for message in self._logged_messages(bot))
             )
+
+
+class HardSlCoverageParityTest(unittest.TestCase):
+    """T1 Phase B: `_hard_sl_order_covers_trade` parity with the pure validator.
+
+    One-directional parity: every case the pure validator (structural +
+    trigger rule) rejects, the consumer must reject too. The consumer is also
+    strictly STRONGER: it binds order identity and whole-position amount on
+    top of the pure rule, and `closePosition` waives only the amount check.
+    """
+
+    TICK = 0.01
+
+    def _trade(self, **kw):
+        trade = {
+            "side": "BUY",
+            "sl": 100.0,
+            "amount": 10.0,
+            "sl_exchange_order_id": "sl-own",
+            "sl_client_order_id": "SL_OWN",
+        }
+        trade.update(kw)
+        return trade
+
+    def _order(self, **kw):
+        base = {
+            "id": "sl-own",
+            "clientOrderId": "SL_OWN",
+            "symbol": "BTC/USDT",
+            "type": "STOP_MARKET",
+            "side": "SELL",
+            "reduceOnly": True,
+            "amount": 10.0,
+            "stopPrice": 100.0,
+        }
+        base.update(kw)
+        return base
+
+    def _pure_rejects(self, order, trade, tick=TICK):
+        if not hard_sl_protective_order(order, trade):
+            return True
+        ok, _ = hard_sl_trigger_adequate(
+            order,
+            expected_sl_side=sl_side_for_trade_side(str(trade.get("side") or "")),
+            expected_stop_price=trade.get("sl"),
+            price_tick=tick,
+        )
+        return not ok
+
+    def test_consumer_rejects_every_case_the_pure_validator_rejects(self):
+        no_trigger = {k: v for k, v in self._order().items() if k != "stopPrice"}
+        cases = [
+            ("wrong_type_stop_limit", self._order(type="STOP_LIMIT"), self._trade()),
+            (
+                "wrong_type_trailing",
+                self._order(type="TRAILING_STOP_MARKET"),
+                self._trade(),
+            ),
+            ("not_reduce_only", self._order(reduceOnly=False), self._trade()),
+            ("wrong_side", self._order(side="BUY"), self._trade()),
+            ("missing_trigger", no_trigger, self._trade()),
+            ("zero_trigger", self._order(stopPrice=0), self._trade()),
+            (
+                "negative_trigger",
+                self._order(stopPrice=-100.0),
+                self._trade(),
+            ),
+            ("nan_trigger", self._order(stopPrice="NaN"), self._trade()),
+            (
+                "contradictory_trigger",
+                self._order(triggerPrice=100.0, stopPrice="100.01"),
+                self._trade(),
+            ),
+            (
+                "laxer_beyond_one_tick_buy",
+                self._order(stopPrice=99.5),
+                self._trade(),
+            ),
+            (
+                "laxer_beyond_one_tick_sell",
+                self._order(side="BUY", stopPrice=100.5),
+                self._trade(side="SELL"),
+            ),
+            (
+                "generic_price_is_not_a_trigger",
+                {**no_trigger, "price": 100.0},
+                self._trade(),
+            ),
+            (
+                "invalid_recorded_sl",
+                self._order(),
+                self._trade(sl=None),
+            ),
+            (
+                # closePosition waives only the amount check: a weak trigger
+                # stays rejected by the pure rule and by the consumer alike.
+                "close_position_with_weak_trigger",
+                self._order(closePosition=True, amount=1.0, stopPrice=99.5),
+                self._trade(),
+            ),
+            ("order_not_a_dict", None, self._trade()),
+        ]
+        for name, order, trade in cases:
+            with self.subTest(case=name):
+                # Parity premise: the pure rule itself rejects this input.
+                self.assertTrue(self._pure_rejects(order, trade))
+                self.assertFalse(
+                    _hard_sl_order_covers_trade(
+                        order, trade, {"amount": 10.0}, price_tick=self.TICK
+                    )
+                )
+
+    def test_consumer_binds_identity_and_amount_beyond_the_pure_validator(self):
+        no_amount = self._trade()
+        no_amount.pop("amount")
+        cases = [
+            # The pure validator accepts all of these; the consumer decides.
+            ("foreign_exchange_id", self._order(id="sl-foreign"), self._trade(), False),
+            (
+                "foreign_client_order_id",
+                self._order(clientOrderId="EXT-OTHER"),
+                self._trade(),
+                False,
+            ),
+            ("partial_amount", self._order(amount=5.0), self._trade(), False),
+            ("full_coverage_matching_identity", self._order(), self._trade(), True),
+            (
+                "amount_read_from_position_info",
+                self._order(),
+                no_amount,
+                True,
+            ),
+            (
+                "close_position_waives_the_amount_check",
+                self._order(closePosition=True, amount=1.0),
+                self._trade(),
+                True,
+            ),
+        ]
+        for name, order, trade, expected in cases:
+            with self.subTest(case=name):
+                self.assertFalse(self._pure_rejects(order, trade))
+                self.assertEqual(
+                    _hard_sl_order_covers_trade(
+                        order, trade, {"amount": 10.0}, price_tick=self.TICK
+                    ),
+                    expected,
+                )
+
+
+class FindVerifiedHardSlOrderTest(unittest.TestCase):
+    """T1 Phase B: verification returns an order only when coverage holds.
+
+    Deterministic fakes: an in-memory order book and market metadata; no
+    network, no clock. A lookup failure fails closed (HALT), never credits a
+    stop it could not inspect.
+    """
+
+    def setUp(self):
+        p = patch.object(Config, "PAPER_MODE", False)
+        p.start()
+        self.addCleanup(p.stop)
+        for name in ("append_execution_event", "send_telegram_msg"):
+            p = patch(f"core.bot_wallet_sync.{name}")
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _order(self, **kw):
+        base = {
+            "id": "sl-own",
+            "clientOrderId": "SL_OWN",
+            "symbol": "BTC/USDT",
+            "type": "STOP_MARKET",
+            "side": "SELL",
+            "reduceOnly": True,
+            "amount": 10.0,
+            "stopPrice": 100.0,
+        }
+        base.update(kw)
+        return base
+
+    def _trade(self, **kw):
+        trade = {
+            "side": "BUY",
+            "sl": 100.0,
+            "amount": 10.0,
+            "sl_exchange_order_id": "sl-own",
+            "sl_client_order_id": "SL_OWN",
+        }
+        trade.update(kw)
+        return trade
+
+    def _bot(self, book=(), fetch=None):
+        if fetch is None:
+
+            def fetch(_symbol=None):
+                return list(book)
+
+        bot = SimpleNamespace(
+            db_lock=RLock(),
+            is_paused=False,
+            integrity_lock_active=False,
+            halt_system_active=False,
+            log=MagicMock(),
+            brain=SimpleNamespace(save_error_snapshot=MagicMock()),
+            execution=SimpleNamespace(
+                exchange=SimpleNamespace(
+                    markets={
+                        "BTC/USDT": {
+                            "info": {
+                                "filters": [
+                                    {
+                                        "filterType": "PRICE_FILTER",
+                                        "tickSize": "0.01",
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                ),
+                fetch_open_orders=fetch,
+            ),
+        )
+        return bot
+
+    def test_covering_stop_is_returned_only_when_coverage_holds(self):
+        for name, order in (
+            ("covering", self._order()),
+            ("weak_trigger", self._order(stopPrice=96.0)),
+            ("partial_amount", self._order(amount=5.0)),
+            (
+                "foreign_identity",
+                self._order(id="sl-foreign", clientOrderId="EXT-OTHER"),
+            ),
+            (
+                "missing_trigger",
+                {k: v for k, v in self._order().items() if k != "stopPrice"},
+            ),
+        ):
+            with self.subTest(case=name):
+                bot = self._bot(book=[order])
+                found = _find_verified_hard_sl_order(
+                    bot, "BTC/USDT", self._trade(), {"amount": 10.0}
+                )
+                if name == "covering":
+                    self.assertIs(found, order)
+                else:
+                    self.assertIsNone(found)
+                    self.assertFalse(bot.is_paused)
+                    self.assertFalse(bot.halt_system_active)
+
+    def test_lookup_failure_halts_instead_of_guessing(self):
+        def _raise(_symbol=None):
+            raise RuntimeError("book unreadable")
+
+        bot = self._bot(fetch=_raise)
+        found = _find_verified_hard_sl_order(
+            bot, "BTC/USDT", self._trade(), {"amount": 10.0}
+        )
+        self.assertEqual(found, "HALT")
+        self.assertTrue(bot.is_paused)
+        self.assertTrue(bot.integrity_lock_active)
+        self.assertTrue(bot.halt_system_active)
+        self.assertTrue(bot.brain.save_error_snapshot.called)
+
+    def test_paper_and_shadow_never_inspect_the_book(self):
+        calls = []
+
+        def _fetch(_symbol=None):
+            calls.append("fetch")
+            return [self._order()]
+
+        bot = self._bot(fetch=_fetch)
+        with patch.object(Config, "PAPER_MODE", True):
+            self.assertIsNone(
+                _find_verified_hard_sl_order(
+                    bot, "BTC/USDT", self._trade(), {"amount": 10.0}
+                )
+            )
+        self.assertIsNone(
+            _find_verified_hard_sl_order(
+                bot,
+                "BTC/USDT",
+                self._trade(is_shadow=True),
+                {"amount": 10.0},
+            )
+        )
+        self.assertEqual(calls, [])
+
+
+class EnsureHardSlAttachedEmergencyRetentionTest(unittest.TestCase):
+    """T1 Phase B: deterministic emergency-retention fixtures.
+
+    Explicit market prices and amounts only (entry 100.0, SL 99.5, tick 0.01,
+    size 10.0): no timing dependence, no network. The observable outcomes: a
+    verified stop is retained and never cancelled, an unverified one is not
+    credited, and no automatic flatten happens while verified protection
+    exists; without verifiable protection the emergency fail-safe fires.
+    """
+
+    def setUp(self):
+        p = patch.object(Config, "PAPER_MODE", False)
+        p.start()
+        self.addCleanup(p.stop)
+        for name in ("append_execution_event", "send_telegram_msg"):
+            p = patch(f"core.bot_wallet_sync.{name}")
+            p.start()
+            self.addCleanup(p.stop)
+        emergency = patch("core.bot_wallet_sync._emergency_market_close_unprotected")
+        self.emergency = emergency.start()
+        self.addCleanup(emergency.stop)
+
+    def _bot(self, book, place):
+        trade = {
+            "side": "BUY",
+            "entry": 100.0,
+            "sl": 99.5,
+            "amount": 10.0,
+            "status": "OPEN",
+            "trade_key": "BTC/USDT",
+            "sl_exchange_order_id": "sl-weak",
+            "entry_client_order_id": "ENTRY-1",
+        }
+        bot = SimpleNamespace(
+            lock=RLock(),
+            db_lock=RLock(),
+            active_trades={"BTC/USDT": trade},
+            is_paused=False,
+            integrity_lock_active=False,
+            halt_system_active=False,
+            log=MagicMock(),
+            brain=SimpleNamespace(
+                save_active_trade_state=MagicMock(return_value=True),
+                save_error_snapshot=MagicMock(),
+            ),
+            execution=SimpleNamespace(
+                exchange=SimpleNamespace(
+                    markets={
+                        "BTC/USDT": {
+                            "info": {
+                                "filters": [
+                                    {
+                                        "filterType": "PRICE_FILTER",
+                                        "tickSize": "0.01",
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                ),
+                fetch_open_orders=lambda _s=None: list(book),
+                place_hard_sl=MagicMock(side_effect=place),
+                cancel_order=MagicMock(),
+                last_hard_sl_error="",
+            ),
+        )
+        return bot, trade
+
+    def _weak_stop(self):
+        return {
+            "id": "sl-weak",
+            "symbol": "BTC/USDT",
+            "type": "STOP_MARKET",
+            "side": "SELL",
+            "reduceOnly": True,
+            "amount": 10.0,
+            "stopPrice": 96.0,
+        }
+
+    def _rejecting_place(self):
+        def _place(symbol, side, amount, price, **_kw):
+            return None
+
+        return _place
+
+    def test_verified_fallback_stop_is_retained_and_never_flattened(self):
+        kept = {
+            "id": "sl-keep",
+            "clientOrderId": "EXT-KEEP",
+            "symbol": "BTC/USDT",
+            "type": "STOP_MARKET",
+            "side": "SELL",
+            "reduceOnly": True,
+            "amount": 10.0,
+            "stopPrice": 99.5,
+        }
+        # The verifier itself decides what counts as verified protection.
+        verified = most_protective_verified_stop([kept], "BUY", 10.0)
+        self.assertIsNotNone(verified)
+        bot, trade = self._bot(
+            book=[self._weak_stop(), kept], place=self._rejecting_place()
+        )
+        bot.execution.last_hard_sl_error = "-2021 Order would immediately trigger"
+        fallback = {"stop": verified}
+
+        result = _ensure_hard_sl_attached(
+            bot, "BTC/USDT", trade, {"amount": 10.0}, fallback=fallback
+        )
+
+        self.assertFalse(result)  # no emergency close was ordered
+        self.assertTrue(fallback["retained"])
+        self.assertEqual(trade["sl_exchange_order_id"], "sl-keep")
+        self.assertEqual(trade["sl_client_order_id"], "EXT-KEEP")
+        self.assertEqual(trade["sl"], 99.5)  # the real retained trigger
+        self.emergency.assert_not_called()
+        bot.execution.cancel_order.assert_not_called()
+        bot.execution.place_hard_sl.assert_called_once()
+
+    def test_unverified_fallback_stop_is_not_credited_and_fail_safe_flattens(self):
+        partial = {
+            "id": "sl-partial",
+            "symbol": "BTC/USDT",
+            "type": "STOP_MARKET",
+            "side": "SELL",
+            "reduceOnly": True,
+            "amount": 5.0,
+            "stopPrice": 99.5,
+        }
+        # A partial stop is not verifiable full coverage.
+        self.assertIsNone(most_protective_verified_stop([partial], "BUY", 10.0))
+        bot, trade = self._bot(
+            book=[self._weak_stop(), partial], place=self._rejecting_place()
+        )
+        bot.execution.last_hard_sl_error = "-2021 Order would immediately trigger"
+        fallback = {"stop": None}
+
+        result = _ensure_hard_sl_attached(
+            bot, "BTC/USDT", trade, {"amount": 10.0}, fallback=fallback
+        )
+
+        self.assertTrue(result)  # the emergency fail-safe fired
+        self.emergency.assert_called_once()
+        args = self.emergency.call_args.args
+        self.assertEqual(args[1], "BTC/USDT")
+        self.assertEqual(args[3], 10.0)
+        self.assertIn("-2021", args[4])
+        # The unverified stop is not credited: the stale identity is untouched.
+        self.assertEqual(trade["sl_exchange_order_id"], "sl-weak")
+        self.assertFalse(fallback.get("retained"))
+        bot.execution.cancel_order.assert_not_called()
+
+    def test_non_covering_recorded_stop_is_repaired_create_validate_cancel(self):
+        ack = {
+            "id": "sl-new",
+            "symbol": "BTC/USDT",
+            "type": "STOP_MARKET",
+            "side": "sell",
+            "amount": 10.0,
+            "status": "open",
+            "info": {"reduceOnly": True},
+            "stopPrice": 99.5,
+        }
+
+        def _place(symbol, side, amount, price, **_kw):
+            return dict(ack)
+
+        bot, trade = self._bot(book=[self._weak_stop()], place=_place)
+
+        result = _ensure_hard_sl_attached(bot, "BTC/USDT", trade, {"amount": 10.0})
+
+        self.assertFalse(result)
+        self.assertEqual(trade["sl_exchange_order_id"], "sl-new")
+        place_call = bot.execution.place_hard_sl.call_args
+        self.assertEqual(place_call.args[:4], ("BTC/USDT", "BUY", 10.0, 99.5))
+        # The stale stop is cancelled only AFTER the replacement is validated.
+        bot.execution.cancel_order.assert_called_once_with("BTC/USDT", "sl-weak")
+        self.emergency.assert_not_called()
 
 
 if __name__ == "__main__":

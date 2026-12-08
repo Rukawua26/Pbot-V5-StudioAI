@@ -53,9 +53,12 @@ Keep each behavior in its own tested and independently verified work-unit commit
 - T0: S1-S6, route parent + two read-only judges, commit: pending - DONE: both assessments
   reviewed, user fallback policy resolved in L2; narrow implementation boundaries recorded in L6.
   No runtime tests performed at this static planning stage.
-- T1: S1/S5/S6, route bounded worker + independent verifier, commit: 17ecb07 - BLOCKED:
+- T1: S1/S5/S6, route bounded worker + independent verifier, commit: 17ecb07 - CLOSED (L38):
   trigger-aware coverage committed; native review approved/acknowledged, functional gates green.
-  Independent verification unavailable under isolation constraints; no equivalent retry.
+  Independent verification, previously unavailable under isolation constraints, is now DONE in its
+  two required phases: (A) a pure 39-row trigger matrix and a 21-row structural matrix with exact
+  verdicts, (B) caller parity (15 rows) plus deterministic retention and repair fixtures. No core
+  defect was exposed; the tests are preservation tests, so there is no RED and none was faked.
   Recovery is phased: A pure validator with bounded tests, then B caller integration and
   deterministic emergency-retention fixtures. Neither phase alone completes T1.
   Risk: item 2 (execution guards), item 3 (shared protection contracts).
@@ -955,3 +958,26 @@ Keep each behavior in its own tested and independently verified work-unit commit
   commit `57de77d`; the other five are accepted as known state in T10. This ends the review chain by
   decision: publishing the branch is the remaining human call, and T1 independent verification and
   T10 testnet keys remain the only other open items on this feature.
+- L38: T1 independent verification completed (test-only unit, 936 inserted lines, no core change).
+  Phase A in `tests/test_execution_safety.py`: a 39-row direct-call matrix for
+  `hard_sl_trigger_adequate` (exact, tighter and one-tick-off triggers accepted; laxer, a real
+  distance disguised as float noise, non-finite/zero/negative/missing, contradictory identity,
+  top-level vs `info` source, invalid target/tick/side rejected) with exact (ok, reason) verdicts, a
+  21-row matrix for `hard_sl_protective_order` (sides, type including an `info`-only type, the
+  reduce-only variants, `closePosition=True` still structural, foreign id/coid still structural at
+  the pure level), and a deterministic emergency-chase fixture with explicit market price proving
+  protective stops are retained and never cancelled while non-protective ones are not. Phase B in
+  `tests/test_adoption_guard_boundaries.py`: a 15-row parity test asserting `_hard_sl_order_covers_
+  trade` rejects every case the pure validator rejects, consumer-only strengthening (foreign
+  identity, partial amount, amount from position info, `closePosition` waiving only the amount
+  check), `_find_verified_hard_sl_order` returning the order only when coverage holds (weak trigger,
+  partial size or foreign identity -> None without halt; fetch failure -> HALT; PAPER/shadow never
+  fetch), and deterministic retention fixtures for `_ensure_hard_sl_attached` (entry 100.0, SL 99.5,
+  size 10.0, tick 0.01, no clock) where a verified fallback built by the production
+  `most_protective_verified_stop` is retained without cancel or emergency close, an unverified
+  partial stop is not credited and the -2021 fail-safe flatten fires, and a non-covering recorded
+  stop is repaired create-validate-cancel. Authoring mistake caught by the worker: a row asserting
+  `closePosition` waives the TRIGGER rule was wrong (it waives only the amount check) and moved to
+  the parity list. Gates: phase files 79 tests OK, five focused suites 181 tests OK, guardian hard-SL
+  6 OK, ruff check/format RC0 (304 files), mypy 139 files RC0. Nothing in core changed, so no native
+  review was due; committed and pushed.
