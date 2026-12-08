@@ -11,6 +11,19 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNNER = ROOT / "scripts/run_offline_isolated.py"
+# The runner deliberately refuses to run without bubblewrap and a project venv
+# whose interpreter it can mount. Where the host cannot satisfy that contract
+# (e.g. a hosted CI runner whose toolcache interpreter needs libraries outside
+# the bounded layout) the honest outcome is an explicit skip, not a weakened
+# sandbox: these tests still run on a workstation that meets the contract.
+CONTAINMENT_UNAVAILABLE = (
+    None
+    if Path("/usr/bin/bwrap").is_file() and (ROOT / ".venv/pyvenv.cfg").is_file()
+    else (
+        "offline containment needs bubblewrap and a project .venv whose "
+        "interpreter is mountable; not available on this host"
+    )
+)
 HELP = """usage: run_offline_isolated.py [--timeout SECONDS] TEST [TEST ...]
 
 Run bounded unittest class/method selections offline in bubblewrap.
@@ -29,6 +42,7 @@ No discovery, arbitrary commands, environment forwarding, or host fallback.
 """
 
 
+@unittest.skipIf(CONTAINMENT_UNAVAILABLE, CONTAINMENT_UNAVAILABLE or "")
 class OfflineRunnerTest(unittest.TestCase):
     def invoke(self, *args, runner=RUNNER):
         return subprocess.run(

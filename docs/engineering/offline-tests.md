@@ -93,3 +93,12 @@ packages, not a defense against a compromised kernel/bubblewrap, malicious concu
 host mount-source replacement, or CPU/memory exhaustion. Dependencies requiring
 unmounted native libraries or external editable installs fail rather than expanding
 mounts automatically. Do not weaken the manifest to make an unrelated test pass.
+
+## Hosted CI
+
+`tests/test_offline_isolated_runner.py` needs bubblewrap and a project `.venv` whose
+interpreter the bounded layout can mount. A hosted CI runner provides neither and its
+toolcache interpreter needs native libraries outside the mounts, so the runner refuses
+(exit 127) — by design, not by regression. Those tests therefore skip there with an
+explicit reason and keep running on a workstation that meets the contract. Do not add a
+host fallback or a wider manifest to make them pass in CI.
