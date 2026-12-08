@@ -11,10 +11,12 @@ from core.bot_wallet_sync import (
     _ensure_hard_sl_attached,
     _provable_orphan_client_id,
     _reconcile_orphan_stop_after_close,
+    _trigger_reference_price,
     classify_adoption_stops,
     sync_wallet,
 )
 from core.config.operational import OperationalConfig
+from core.time_utils import monotonic_now
 
 POS = [
     {
@@ -970,6 +972,86 @@ class T6ReviewFollowUpTest(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertTrue(bot.halt_system_active)
         self.assertIn("ORPHAN_INFLIGHT_STOP_IDENTITY_UNVERIFIED", self._reasons(bot))
+
+    def _price_bot(self, prices=None, stamps=None):
+        bot, _calls = self._bot()
+        bot.price_lock = RLock()
+        bot.live_prices = dict(prices or {})
+        bot.live_prices_ts = dict(stamps or {})
+        return bot
+
+    def _logged_messages(self, bot):
+        return [str(call.args[0]) for call in bot.log.call_args_list if call.args]
+
+    def test_ticker_reference_covers_every_symbol_key_form(self):
+        # R3-001/R4-liveprice-key-coverage: a settlement-suffixed symbol must
+        # find its live ticker under every key form (as given, slash-stripped,
+        # and both without the settlement suffix); a populated map with no
+        # usable entry degrades to the mark price with one visible line.
+        position = {"markPrice": 100.0}
+        for key in ("BTC/USDT:USDT", "BTCUSDT:USDT", "BTC/USDT", "BTCUSDT"):
+            bot = self._price_bot({key: 101.0}, {key: monotonic_now()})
+            self.assertEqual(
+                _trigger_reference_price(bot, "BTC/USDT:USDT", position), 101.0
+            )
+            self.assertFalse(
+                any("mark" in message for message in self._logged_messages(bot))
+            )
+        bot = self._price_bot({"ETHUSDT": 5.0}, {"ETHUSDT": monotonic_now()})
+        self.assertEqual(
+            _trigger_reference_price(bot, "BTC/USDT:USDT", position), 100.0
+        )
+        self.assertTrue(
+            any(
+                "BTC/USDT:USDT" in message and "mark" in message
+                for message in self._logged_messages(bot)
+            ),
+            self._logged_messages(bot),
+        )
+
+    def test_no_degradation_log_when_the_live_map_is_empty(self):
+        # The degradation line reports a populated map that yielded nothing;
+        # with no live map at all there is nothing to degrade from, so the
+        # mark fallback stays silent.
+        bot = self._price_bot({}, {})
+        self.assertEqual(
+            _trigger_reference_price(bot, "BTC/USDT:USDT", {"markPrice": 100.0}),
+            100.0,
+        )
+        self.assertEqual(self._logged_messages(bot), [])
+
+    def test_zero_ticker_max_age_window_means_nothing_is_fresh(self):
+        # R3-002: an explicit WS_TICKER_MAX_AGE_SECONDS = 0 is honored as
+        # "nothing is fresh"; only None or a non-numeric value falls back to
+        # the 15s default.
+        prices = {"BTC/USDT": 101.0}
+        stamps = {"BTC/USDT": monotonic_now()}
+        position = {"markPrice": 100.0}
+        with patch.object(Config, "WS_TICKER_MAX_AGE_SECONDS", 0):
+            bot = self._price_bot(prices, stamps)
+            self.assertEqual(_trigger_reference_price(bot, "BTC/USDT", position), 100.0)
+        for fallback in (None, "not-a-number"):
+            with patch.object(Config, "WS_TICKER_MAX_AGE_SECONDS", fallback):
+                bot = self._price_bot(prices, stamps)
+                self.assertEqual(
+                    _trigger_reference_price(bot, "BTC/USDT", position), 101.0
+                )
+
+    def test_future_stamp_is_not_fresh(self):
+        # R4-stamp-clock-assumption: only 0.0 <= age <= max_age is fresh. A
+        # stamp ahead of the monotonic clock (e.g. written with a wall clock)
+        # is untrusted and fails closed to the mark price.
+        position = {"markPrice": 100.0}
+        bot = self._price_bot(
+            {"BTC/USDT": 101.0}, {"BTC/USDT": monotonic_now() + 600.0}
+        )
+        self.assertEqual(_trigger_reference_price(bot, "BTC/USDT", position), 100.0)
+        bot = self._price_bot({"BTC/USDT": 101.0}, {"BTC/USDT": monotonic_now()})
+        self.assertEqual(_trigger_reference_price(bot, "BTC/USDT", position), 101.0)
+        bot = self._price_bot(
+            {"BTC/USDT": 101.0}, {"BTC/USDT": monotonic_now() - 600.0}
+        )
+        self.assertEqual(_trigger_reference_price(bot, "BTC/USDT", position), 100.0)
 
 
 if __name__ == "__main__":

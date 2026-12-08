@@ -148,7 +148,9 @@ Keep each behavior in its own tested and independently verified work-unit commit
   into the default); `R3-003` (this document's L30 per-file test count was off by one, corrected in
   place); `R4-stamp-clock-assumption` (`monotonic_now() - stamp` reads as fresh if the writer ever
   stamps with a wall clock; a negative age should be untrusted).
-  Commit: pending. Risk: item 2.
+  Commit: pending - IMPLEMENTED (L32): the six substantive advisories closed with RED first in one
+  unit (4 RED failures before the fix; the docstring one has no observable behavior to reverse).
+  Risk: item 2.
 
 - T5: S2/S3/S5/S6/S9, route bounded worker per unit (sequential: T5a and T5c share
   `core/bot_wallet_sync.py`) + independent verifier + native review per commit, commit: pending -
@@ -823,3 +825,21 @@ Keep each behavior in its own tested and independently verified work-unit commit
   accounting, which is corrected here. Before the review, independent verification PASSed all seven
   T6 items by reversal and its three test-gap findings were closed (existing-stop wiring, the R4-002
   report half, and the log assertion).
+- L32: T7 implemented in one unit (`core/bot_wallet_sync.py`, `core/reconciliation.py` plus two
+  test files; 227 inserted lines, 4 new tests). Decisions and evidence: (1) the bootstrap conflict
+  branch records `key_conflict: True` and, when the retained stop is over the adoption risk budget,
+  halts through `halt_adoption_risk_budget` with the same call shape as the non-conflict path
+  (`protection_verified=True`, `source="bootstrap_reconciliation"`, `retained_trigger`), so a
+  contended key stops the adoption but never the budget enforcement; the within-budget conflict
+  still only skips. (2) `_provable_orphan_client_id` docstring now states the real contract (recorded
+  coid only on an exact exchange-id match, otherwise the pending reservation as a weaker claim); no
+  behavior change, which is why it has no RED. (3) `_trigger_reference_price` tries four key forms
+  (as given, slash-stripped, and both with the settlement suffix stripped), so `BTC/USDT:USDT`
+  finds `BTCUSDT`. (4) An explicit `WS_TICKER_MAX_AGE_SECONDS = 0` means nothing is fresh; only
+  None or non-numeric falls back to 15.0. (5) Freshness is `0.0 <= age <= max_age`, so a wall-clock
+  stamp (negative age) fails closed to the mark. (6) When the live map is populated but nothing
+  matches, one line names the symbol and the mark fallback, making the degradation observable.
+  RED observed: ticker key form `100.0 != 101.0`; zero window `101.0 != 100.0`; future stamp
+  `101.0 != 100.0`; conflict over-budget `False is not true`. GREEN: `T6ReviewFollowUpTest` +
+  `BootstrapAdoptionConflictTest` 11 tests OK; five focused suites 25/44/54/31/13 OK; ruff check and
+  ruff format RC0 (304 files); mypy 139 files RC0. Independent verification and commit pending.

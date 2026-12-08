@@ -1481,6 +1481,98 @@ class BootstrapAdoptionConflictTest(unittest.TestCase):
         names = [call.args[1] for call in events.call_args_list]
         self.assertIn("BOOTSTRAP_ADOPTION_KEY_CONFLICT", names)
 
+    @patch("core.reconciliation.Config.MAX_RISK_USD", 2.0)
+    @patch("core.reconciliation.Config.RISK_PER_TRADE_PCT", 0.012)
+    def test_conflict_with_over_budget_retained_stop_still_halts(self):
+        # T7/R1-bootstrap-conflict-overbudget-halt-skip: the conflict skips
+        # only the occupied record; it must not swallow the budget enforcement.
+        # A crossed budget target retains the most protective verified stop,
+        # and when that retained stop is over budget the adoption still HALTs,
+        # with the conflict record carrying a ``key_conflict`` marker.
+        occupied = {"trade_key": "ETH/USDT", "symbol": "ETH/USDT", "status": "OPEN"}
+        bot = SimpleNamespace()
+        bot.lock = RLock()
+        bot.db_lock = RLock()
+        bot.active_trades = {}
+        bot.balance = 100.0
+        bot.is_paused = False
+        bot.integrity_lock_active = False
+        bot.halt_system_active = False
+        bot.log = MagicMock()
+        bot.execution = SimpleNamespace(
+            fetch_positions=lambda: [
+                {
+                    "symbol": "ETH/USDT:USDT",
+                    "contracts": 0.5,
+                    "side": "long",
+                    "entryPrice": 3000,
+                }
+            ],
+            fetch_open_orders=lambda: [
+                {
+                    "id": "existing-sl",
+                    "symbol": "ETH/USDT",
+                    "type": "STOP_MARKET",
+                    "side": "SELL",
+                    "reduceOnly": True,
+                    "amount": 0.5,
+                    "stopPrice": 2994.0,
+                    "clientOrderId": "S_EXISTING",
+                }
+            ],
+            place_hard_sl=MagicMock(),
+            # Market below the budget target (2997.6): the target is crossed,
+            # so the verified 2994 stop is retained, and its own risk
+            # (0.5 * (3000 - 2994) = $3) exceeds the $1.2 budget.
+            fetch_ticker=lambda _symbol: {"last": 2995},
+        )
+        bot.get_current_balance = lambda: 100.0
+        bot.brain = SimpleNamespace(
+            save_active_trade_state=MagicMock(),
+            save_error_snapshot=MagicMock(),
+            delete_active_trade_state=MagicMock(),
+        )
+
+        with patch("core.reconciliation.append_execution_event") as events:
+            real_classify = reconciliation_classify_adoption_stops
+
+            def _classify(*args, **kwargs):
+                # A concurrent writer takes the key after the DB snapshot and
+                # before the retained-stop write: that is the conflict.
+                bot.active_trades["ETH/USDT"] = occupied
+                result = real_classify(*args, **kwargs)
+                bot.active_trades["ETH/USDT"] = occupied
+                return result
+
+            with patch("core.reconciliation.classify_adoption_stops", _classify):
+                reconcile_bootstrap_state(bot)
+
+        self.assertIs(bot.active_trades["ETH/USDT"], occupied)
+        bot.brain.save_active_trade_state.assert_not_called()
+        bot.execution.place_hard_sl.assert_not_called()
+        self.assertTrue(bot.halt_system_active)
+        self.assertTrue(bot.is_paused)
+        self.assertTrue(bot.integrity_lock_active)
+        snapshots = [
+            (call.args[1], call.args[2])
+            for call in bot.brain.save_error_snapshot.call_args_list
+        ]
+        self.assertIn("BOOTSTRAP_ADOPTION_KEY_CONFLICT", [r for r, _d in snapshots])
+        self.assertIn("ADOPTION_RISK_BUDGET_EXCEEDED", [r for r, _d in snapshots])
+        conflict_details = [
+            d for r, d in snapshots if r == "BOOTSTRAP_ADOPTION_KEY_CONFLICT"
+        ]
+        self.assertTrue(conflict_details)
+        self.assertIs(conflict_details[0].get("key_conflict"), True)
+        halt_details = [d for r, d in snapshots if r == "ADOPTION_RISK_BUDGET_EXCEEDED"]
+        self.assertTrue(halt_details)
+        self.assertTrue(halt_details[0].get("protection_verified"))
+        self.assertEqual(halt_details[0].get("retained_trigger"), 2994.0)
+        self.assertEqual(halt_details[0].get("source"), "bootstrap_reconciliation")
+        names = [call.args[1] for call in events.call_args_list]
+        self.assertIn("BOOTSTRAP_ADOPTION_KEY_CONFLICT", names)
+        self.assertIn("ADOPTION_RISK_BUDGET_EXCEEDED", names)
+
 
 if __name__ == "__main__":
     unittest.main()

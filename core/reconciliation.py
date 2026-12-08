@@ -1015,6 +1015,10 @@ def reconcile_bootstrap_state(bot):
                                 (existing or {}).get("status") or ""
                             ),
                             "retained_stop_id": str(stop.get("id") or ""),
+                            # Marks this conflict as the reason the record was
+                            # skipped, so an over-budget halt on the same pass
+                            # is attributable to the contended key.
+                            "key_conflict": True,
                         }
                     else:
                         bot.active_trades[trade_key] = adopted_trade
@@ -1035,6 +1039,27 @@ def reconcile_bootstrap_state(bot):
                         f"↩️ {symbol}: otro registro ya ocupa {trade_key}; "
                         "se omite solo esta adopción (conflicto visible)."
                     )
+                    if stop_over:
+                        # The conflict skips the record, never the budget
+                        # enforcement: a retained stop over budget still
+                        # HALTs for manual resolution exactly like the
+                        # non-conflict path, attributable via the recorded
+                        # key_conflict marker
+                        # (R1-bootstrap-conflict-overbudget-halt-skip).
+                        halt_adoption_risk_budget(
+                            bot,
+                            symbol,
+                            adoption_risk_budget_details(
+                                risk_plan,
+                                symbol=symbol,
+                                side=info["side"],
+                                entry=entry_price,
+                                amount=amount,
+                                protection_verified=True,
+                                source="bootstrap_reconciliation",
+                                retained_trigger=adoption_stop_trigger(stop),
+                            ),
+                        )
                     return False
                 if stop_over:
                     halt_adoption_risk_budget(

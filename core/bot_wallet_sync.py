@@ -286,13 +286,16 @@ def _cancel_stale_sl(bot, symbol: str, stale_id: str, new_id) -> None:
 
 
 def _provable_orphan_client_id(trade: dict, order) -> str:
-    """The clientOrderId THIS bot provably sent for ``order``, else "".
+    """The recorded coid is returned ONLY on an exact exchange-id match.
 
     Provenance is never read from the exchange order itself: canceling by a
     coid taken from the book could hit a manual stop the bot never placed.
-    The recorded coid counts only when the recorded exchange id is the exact
+    The recorded coid counts only when the recorded exchange id is that exact
     order, and it outranks the pending repair reservation, which may never
     have reached the exchange (R1-own-coid-invariant, R1/R3-coid-precedence).
+    Otherwise the pending repair reservation is returned: it is a weaker
+    claim - intent this bot may never have placed - and the caller must
+    treat it as such, never as proof that ``order`` is this bot's own.
     """
     order_id = str((order or {}).get("id") or "")
     recorded_id = str(trade.get("sl_exchange_order_id") or "")
@@ -316,18 +319,49 @@ def _trigger_reference_price(bot, symbol: str, position) -> float | None:
     lock = getattr(bot, "price_lock", None)
     if lock is None:
         return mark
-    max_age = float(getattr(Config, "WS_TICKER_MAX_AGE_SECONDS", 15.0) or 15.0)
+    # An explicit 0 window means "nothing is fresh"; only a missing or
+    # non-numeric value falls back to the default (R3-002).
+    try:
+        max_age = float(getattr(Config, "WS_TICKER_MAX_AGE_SECONDS", 15.0))
+    except (TypeError, ValueError):
+        max_age = 15.0
+    # Unified perpetual symbols look like "BTC/USDT:USDT": try the symbol as
+    # given and its slash-stripped form, plus both with any settlement suffix
+    # after ":" stripped, or the plain slash-stripped form matches nothing
+    # (R3-001/R4-liveprice-key-coverage).
+    raw_symbol = str(symbol or "")
+    base_symbol = raw_symbol.split(":", 1)[0]
+    keys = []
+    for candidate in (
+        raw_symbol,
+        raw_symbol.replace("/", ""),
+        base_symbol,
+        base_symbol.replace("/", ""),
+    ):
+        if candidate and candidate not in keys:
+            keys.append(candidate)
     with lock:
         prices = getattr(bot, "live_prices", None) or {}
         stamps = getattr(bot, "live_prices_ts", None) or {}
-        for key in (symbol, str(symbol).replace("/", "")):
+        for key in keys:
             try:
                 price = float(prices.get(key) or 0.0)
                 stamp = float(stamps.get(key) or 0.0)
             except (TypeError, ValueError):
                 continue
-            if price > 0 and stamp > 0 and (monotonic_now() - stamp) <= max_age:
+            # Only 0.0 <= age <= max_age is fresh: a stamp ahead of the
+            # monotonic clock (age below zero, e.g. written with a wall
+            # clock) is untrusted and fails closed (R4-stamp-clock-assumption).
+            age = monotonic_now() - stamp
+            if price > 0 and stamp > 0 and 0.0 <= age <= max_age:
                 return price
+    if prices:
+        # The map is populated but nothing matched or survived the freshness
+        # window: make the degradation to the mark price observable.
+        bot.log(
+            f"⚠️ {symbol}: sin precio fresco del ticker "
+            f"({', '.join(keys)}); se usa el precio mark como referencia."
+        )
     return mark
 
 
