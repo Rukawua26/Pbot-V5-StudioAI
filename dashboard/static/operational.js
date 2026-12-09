@@ -433,6 +433,19 @@
             }).catch(function() {});
         }
 
+        // Edad del dato en lenguaje humano: un cierre de hace dos meses no puede
+        // leerse como reciente cuando el bot estuvo apagado.
+        function opAgeText(ts) {
+            var parsed = Date.parse(ts);
+            if (!isFinite(parsed)) return '';
+            var seconds = (Date.now() - parsed) / 1000;
+            if (seconds < 0) return ' · fecha futura';
+            if (seconds < 60) return ' · hace instantes';
+            if (seconds < 3600) return ' · hace ' + Math.floor(seconds / 60) + ' min';
+            if (seconds < 86400) return ' · hace ' + Math.floor(seconds / 3600) + ' h';
+            return ' · hace ' + Math.floor(seconds / 86400) + ' d';
+        }
+
         function renderOperationalLedger(trades) {
             var el = document.getElementById('operational-ledger');
             if (!el) return;
@@ -460,7 +473,7 @@
                 return '<div class="op-ledger-row">' +
                     '<span>' + reasonHtml + '</span>' +
                     '<b class="mono">' + esc(t.symbol || '—') + '</b>' +
-                    '<span class="text-muted">' + esc(fmtTs(t.timestamp)) + ' · ' + esc(detail) + (t.is_shadow ? ' · shadow' : '') + '</span>' +
+                    '<span class="text-muted">' + esc(fmtTs(t.timestamp)) + esc(opAgeText(t.timestamp)) + ' · ' + esc(detail) + (t.is_shadow ? ' · shadow' : '') + '</span>' +
                     '<span class="mono ' + pnlCls + '">' + esc(pnlText) + '</span>' +
                 '</div>';
             }).join('');

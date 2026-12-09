@@ -815,7 +815,7 @@
 
         /* ===== SIDEBAR: STATE ===== */
         function fetchState() {
-            fetch(API+'/state').then(function(r){if(!r.ok)return;r.json().then(function(s){
+            fetch(API+'/state').then(function(r){if(!r.ok){if(typeof renderOperationalView==='function')renderOperationalView(null);return;}r.json().then(function(s){
                 var m=s.mode||'', mLabel=m||'—', e=document.getElementById('mode-display');
                 e.textContent=mLabel; e.className='text-xs px-2 py-0.5 rounded font-bold mono '+(m==='REAL'?'bg-rose-500/20 text-rose-400 border border-rose-500/30':'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30');
                 document.getElementById('mode-label').textContent=mLabel;
@@ -865,7 +865,7 @@
                 renderSideTrades('shadow-trades-list',s.shadow_trades||[],true);
                 renderActivePositions(s.active_trades||[], s.shadow_trades||[]);
                 renderQuickRadar(s.radar||[]);
-            })}).catch(function(){});
+            })}).catch(function(){if(typeof renderOperationalView==='function')renderOperationalView(null);});
         }
 
         function renderSideTrades(id, arr, sh) {
