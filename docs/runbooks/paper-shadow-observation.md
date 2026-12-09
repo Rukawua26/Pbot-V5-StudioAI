@@ -75,6 +75,24 @@ Importante: ninguna estrategia probada hasta ahora tiene ventaja (ver `odd/tasks
 `mtf-pullback-v2.md`, `mean-reversion-v3.md`). Esta campana valida la operativa (sizing, ordenes,
 stops, reconciliacion), no la rentabilidad.
 
+## Universo de pares: solo cripto
+
+El escaner considera solo contratos con `underlyingType` permitido por
+`SCAN_UNDERLYING_TYPES` (default `COIN`). Binance tambien lista ~255 perpetuos
+`TRADIFI_PERPETUAL` (acciones como NVDA o SKHYNIX, ETFs como SOXL, commodities como
+XAU) que no son cripto y suelen fallar la descarga de velas (aparecian en el radar
+como `TIMEOUT` con RSI 0). El triaje los excluye en la Capa 1 y lo informa en el log
+(`🪙 [TRIAJE] N contratos fuera por tipo de subyacente`). Un contrato sin tipo
+informado se mantiene y se cuenta. `SCAN_UNDERLYING_TYPES=ALL` desactiva el filtro.
+
+## Reiniciar la billetera simulada
+
+En PAPER el saldo simulado se persiste en `tools/sniper_brain.db`
+(`system_meta`, clave `simulated_wallet_state_v1`) y sobrevive a los reinicios:
+`PAPER_INITIAL_BALANCE` solo se usa cuando no hay billetera guardada. Para empezar
+una campana nueva con otro saldo, con el bot parado, hacer copia de la base y borrar
+esa clave; al arrancar se toma `PAPER_INITIAL_BALANCE`.
+
 ## Reporte semanal
 
 ```bash

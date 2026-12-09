@@ -34,6 +34,12 @@ class Config(OperationalConfig, StrategyConfig):
     MAX_SLIPPAGE = _env_float("MAX_SLIPPAGE", 0.001)
     VIRTUAL_FEE = _env_float("VIRTUAL_FEE", 0.001)
     STRATEGY_ENGINE: str = str(_env_str("STRATEGY_ENGINE", "triple_tf") or "triple_tf")
+    # Binance underlyingType values the scanner may trade, comma separated.
+    # "COIN" keeps crypto only and drops TRADIFI_PERPETUAL equities/commodities
+    # (NVDA, XAU, SKHYNIX...), INDEX and PREMARKET. Empty or "ALL" disables it.
+    SCAN_UNDERLYING_TYPES: str = str(
+        _env_str("SCAN_UNDERLYING_TYPES", "COIN") or "COIN"
+    )
     # Gate REAL para TTF: sin este flag, las senales TTF se bloquean fuera de PAPER
     TTF_REAL_ENABLED = _env_bool("TTF_REAL_ENABLED", False)
     TTF_MIN_FVG_GAP_PCT = _env_float("TTF_MIN_FVG_GAP_PCT", 0.30)

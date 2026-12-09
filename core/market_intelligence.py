@@ -67,6 +67,30 @@ def _compact_ticker(ticker, vol_24h=None, last=None):
     return compact
 
 
+def allowed_underlying_types():
+    """Underlying types the scanner may consider; empty set means no filter."""
+    raw = str(getattr(Config, "SCAN_UNDERLYING_TYPES", "COIN") or "").strip()
+    if not raw or raw.upper() == "ALL":
+        return set()
+    return {token.strip().upper() for token in raw.split(",") if token.strip()}
+
+
+def market_underlying_type(bot, symbol):
+    """Binance ``underlyingType`` of a loaded market (COIN, EQUITY...), else None."""
+    exchange = getattr(getattr(bot, "execution", None), "exchange", None)
+    markets = getattr(exchange, "markets", None)
+    if not isinstance(markets, dict):
+        return None
+    market = markets.get(symbol)
+    if not isinstance(market, dict):
+        return None
+    info = market.get("info")
+    if not isinstance(info, dict):
+        return None
+    value = info.get("underlyingType")
+    return str(value).upper() if value else None
+
+
 def apply_hard_operability_filters(bot, snapshot):
     load_controls = getattr(
         bot,
@@ -425,6 +449,9 @@ def get_active_market_snapshot(bot, pool_limit=None):
 
                     # Construir pool de candidatos inicial
                     all_candidates = []
+                    allowed_types = allowed_underlying_types()
+                    excluded_by_type = 0
+                    unknown_type = 0
                     for symbol, ticker in raw_tickers.items():
                         if not (
                             symbol.endswith("/USDT") or symbol.endswith("/USDT:USDT")
@@ -435,6 +462,17 @@ def get_active_market_snapshot(bot, pool_limit=None):
                             for x in ["DOWN", "UP", "BEAR", "BULL", "_", "BUSD", "USDC"]
                         ):
                             continue
+                        # Solo el tipo de subyacente permitido (default COIN = cripto):
+                        # acciones, ETFs y commodities TRADIFI quedan fuera. Un par
+                        # cuyo tipo no se conoce se mantiene y se cuenta en el log,
+                        # para no vaciar el escaner si el exchange no informa el tipo.
+                        if allowed_types:
+                            underlying = market_underlying_type(bot, symbol)
+                            if underlying is None:
+                                unknown_type += 1
+                            elif underlying not in allowed_types:
+                                excluded_by_type += 1
+                                continue
                         clean_sym = Config.sanitize_symbol(symbol)
                         if clean_sym and clean_sym.endswith("/USDT"):
                             vol_24h = float(ticker.get("quoteVolume", 0) or 0)
@@ -461,6 +499,12 @@ def get_active_market_snapshot(bot, pool_limit=None):
                                 }
                             )
 
+                    if excluded_by_type or unknown_type:
+                        bot.log(
+                            f"🪙 [TRIAJE] {excluded_by_type} contratos fuera por tipo de "
+                            f"subyacente (permitidos: {sorted(allowed_types)}); "
+                            f"{unknown_type} sin tipo informado se mantienen"
+                        )
                     bot._market_cache = {
                         "candidates": all_candidates,
                     }
