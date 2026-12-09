@@ -41,6 +41,16 @@ jobs:
           pip install -r requirements.lock
           pip install -r requirements-dev.lock
 
+      - name: Prepare offline containment (bubblewrap + distro interpreter)
+        # The offline runner mounts /usr, /lib and /lib64 wholesale, so it can
+        # run an interpreter that lives there. The setup-python toolcache lives
+        # under /opt, which is deliberately NOT mounted, so the project venv is
+        # created from the distro interpreter instead of the toolcache one.
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap python3.12-venv
+          /usr/bin/python3.12 -m venv .venv
+
       - name: Dependency consistency check
         run: |
           python -m pip check
