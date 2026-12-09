@@ -366,6 +366,8 @@
             var balanceEl = document.getElementById('operational-balance');
             var realCountEl = document.getElementById('operational-open-count');
             var shadowCountEl = document.getElementById('operational-shadow-count');
+            var uptimeEl = document.getElementById('operational-uptime');
+            var gapsEl = document.getElementById('operational-gaps');
 
             if (!state) {
                 renderOperationalVerdict(null, []);
@@ -375,6 +377,8 @@
                 if (balanceEl) balanceEl.textContent = '—';
                 if (realCountEl) realCountEl.textContent = '—';
                 if (shadowCountEl) shadowCountEl.textContent = '—';
+                if (uptimeEl) uptimeEl.textContent = '—';
+                if (gapsEl) gapsEl.textContent = '—';
                 var emptyLabelEl = document.getElementById('operational-open-label');
                 if (emptyLabelEl) emptyLabelEl.textContent = 'abiertas';
                 return;
@@ -401,6 +405,30 @@
             var balance = opNumber(state.balance);
             if (balanceEl) {
                 balanceEl.textContent = balance === null ? '—' : '$' + balance.toFixed(2);
+            }
+            // B: la sesion observada. uptime_seconds lo publica el snapshot y los
+            // huecos viven por trade: un apagon se cuenta donde dejo rastro, no
+            // se estima por reloj de pared.
+            var uptimeMinutes = opNumber(state.uptime_seconds);
+            if (uptimeEl) {
+                uptimeEl.textContent = uptimeMinutes === null ? '—' : opDuration(uptimeMinutes / 60);
+                uptimeEl.title = 'Tiempo con el proceso en marcha en esta sesion';
+            }
+            if (gapsEl) {
+                var gapTrades = 0;
+                var gapMinutes = 0;
+                positions.forEach(function(trade) {
+                    var gap = opNumber(trade && trade.recovery_gap_minutes);
+                    if (gap !== null && gap > 0) {
+                        gapTrades += 1;
+                        gapMinutes += gap;
+                    }
+                });
+                gapsEl.textContent = gapTrades ? gapTrades + ' · ' + opDuration(gapMinutes) : '0';
+                gapsEl.className = 'font-bold ' + (gapTrades ? 'text-amber-400' : 'text-theme');
+                gapsEl.title = gapTrades
+                    ? 'Posiciones que sobrevivieron a un apagado, con el tiempo no observado acumulado'
+                    : 'Ninguna posicion abierta registro un apagon en esta sesion';
             }
             var realTotal = opNumber(state.active_trades_count);
             var shadowTotal = opNumber(state.shadow_trades_count);
@@ -431,6 +459,15 @@
                 if (!r.ok) return;
                 r.json().then(function(d) { renderOperationalLedger(d.trades || []); });
             }).catch(function() {});
+        }
+
+        // Duracion en lenguaje humano para la cabecera de sesion.
+        function opDuration(totalMinutes) {
+            var minutes = Math.max(0, Math.floor(totalMinutes || 0));
+            if (minutes < 60) return minutes + ' min';
+            var hours = Math.floor(minutes / 60);
+            var rest = minutes % 60;
+            return rest ? hours + ' h ' + rest + ' min' : hours + ' h';
         }
 
         // Edad del dato en lenguaje humano: un cierre de hace dos meses no puede
