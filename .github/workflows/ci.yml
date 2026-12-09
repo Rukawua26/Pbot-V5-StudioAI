@@ -41,16 +41,6 @@ jobs:
           pip install -r requirements.lock
           pip install -r requirements-dev.lock
 
-      - name: Prepare offline containment (bubblewrap + distro interpreter)
-        # The offline runner mounts /usr, /lib and /lib64 wholesale, so it can
-        # run an interpreter that lives there. The setup-python toolcache lives
-        # under /opt, which is deliberately NOT mounted, so the project venv is
-        # created from the distro interpreter instead of the toolcache one.
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq bubblewrap python3.12-venv
-          /usr/bin/python3.12 -m venv .venv
-
       - name: Dependency consistency check
         run: |
           python -m pip check
@@ -139,3 +129,30 @@ jobs:
       - name: Build Docker image
         run: |
           docker build -t sniper-ai .
+
+  containment:
+    # The offline runner binds /usr, /lib and /lib64 read-only and refuses
+    # anything else, so it needs an interpreter that lives under those prefixes
+    # plus bubblewrap. The hosted runner offers neither (its Python is under
+    # /opt, which is deliberately not mounted), so this job runs the suite in a
+    # container that has both. Privileged is required for user namespaces.
+    runs-on: ubuntu-latest
+    container:
+      image: python:3.12-slim
+      options: --privileged
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4
+
+      - name: Install bubblewrap
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq bubblewrap
+
+      - name: Project venv (no system site-packages)
+        run: |
+          python -m venv .venv
+          ./.venv/bin/python -c "import sys; print(sys.version)"
+
+      - name: Offline containment suite
+        run: |
+          ./.venv/bin/python -m unittest tests.test_offline_isolated_runner -v
