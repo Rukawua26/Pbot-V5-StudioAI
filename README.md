@@ -183,7 +183,11 @@ cp .env.example .env
 ./.venv/bin/python main.py
 
 # Opción B: Servidor API Dashboard (Production FastAPI)
-SNIPER_DISABLE_FILE_TELEMETRY=1 ./.venv/bin/python tools/dashboard_api_server.py
+# El lanzador soportado es dashboard/run.sh (uvicorn con el módulo). Ejecutar el
+# archivo directamente falla: Python pondría tools/ en el path y no la raíz.
+./dashboard/run.sh
+# equivalente manual:
+# ./.venv/bin/uvicorn tools.dashboard_api_server:app --host 127.0.0.1 --port 8000
 
 ```
 
