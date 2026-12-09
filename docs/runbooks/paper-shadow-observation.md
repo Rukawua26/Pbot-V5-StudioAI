@@ -83,6 +83,17 @@ stops, reconciliacion), no la rentabilidad.
 
 El reporte usa `logs/runtime_metrics.jsonl` y resume vetos, boosts, overrides, trades SHADOW cerrados y ciclos FVG.
 
+Para una campaña repartida en varias sesiones (la máquina no está encendida 24/7),
+guardá cada salida con `--json` y compará después:
+
+```bash
+./.venv/bin/python tools/shadow_validation_report.py --campaign <campaña> --json > reports/shadow_sesion_N.json
+./.venv/bin/python tools/shadow_session_compare.py reports/shadow_sesion_*.json
+```
+
+La tabla da, por sesión: trades cerrados, winrate, expectancia en % y USD, profit
+factor, PnL y fees, el delta contra la primera sesión y el reparto por régimen.
+
 ## Evidencia minima
 
 - FVG: alertas totales, falsos positivos, fills posteriores, timing util.
